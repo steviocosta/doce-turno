@@ -57,6 +57,7 @@
 
       this.entrance = { x: 180, y: 1030 };
       this.exit = { x: 1070, y: 1030 };
+      this.staffExit = { x: 1070, y: 940 };
 
       this.entryQueueSpots = [
         { x: 180, y: 880 },
@@ -73,6 +74,13 @@
       ];
 
       this.stations = this.createStations();
+      for (const [extraId, baseId, x] of [['espresso_2', 'espresso_1', 1200], ['oven_2', 'oven_1', 1200]]) {
+        const base = this.getStation(baseId);
+        this.stations.push({
+          ...base, id: extraId, x, label: `${base.label} 2`,
+          interactPos: { ...base.interactPos, x }, owned: false, enabled: false
+        });
+      }
     }
 
     createStations() {
@@ -281,7 +289,7 @@
           y: 800,
           w: 94,
           h: 72,
-          interactPos: { x: 1326, y: 800 },
+          interactPos: { x: 1245, y: 866 },
           progress: 0,
           processingCustomerId: null
         },
@@ -337,11 +345,58 @@
     }
 
     getStationsByType(type) {
-      return this.stations.filter((s) => s.type === type);
+      return this.stations.filter((s) => s.type === type && s.enabled !== false);
     }
 
-    setActiveTableCount(count) {
-      const clamped = DoceTurno.clamp(count, 1, 6);
+    getWalls() {
+      const b = this.building;
+      const right = b.x + b.w;
+      const south = b.y + b.h;
+      return [
+        { x: b.x - 8, y: b.y, w: 16, h: b.h, color: '#9b7154' },
+        { x: right - 8, y: b.y, w: 16, h: b.h, color: '#9b7154' },
+        { x: b.x, y: south - 8, w: 130 - b.x, h: 16, color: '#9b7154' },
+        { x: 230, y: south - 8, w: 790, h: 16, color: '#9b7154' },
+        { x: 1120, y: south - 8, w: right - 1120, h: 16, color: '#9b7154' },
+        { x: 882, y: b.y, w: 16, h: 169, color: '#c8a989' },
+        { x: 882, y: 415, w: 16, h: 80, color: '#c8a989' },
+        { x: 882, y: 600, w: 16, h: 115, color: '#c8a989' },
+        { x: 882, y: 915, w: 16, h: 65, color: '#c8a989' },
+        { x: 898, y: 632, w: 242, h: 16, color: '#a9b4a2' },
+        { x: 1250, y: 632, w: 105, h: 16, color: '#a9b4a2' },
+        { x: 1472, y: b.y, w: 16, h: 164, color: '#8fa8af' },
+        { x: 1472, y: 360, w: 16, h: 360, color: '#8fa8af' },
+        { x: 1472, y: 845, w: 16, h: 135, color: '#8fa8af' }
+      ];
+    }
+
+    getNavigation(publicOnly = false) {
+      const key = publicOnly ? 'customerNavigation' : 'staffNavigation';
+      if (!this[key]) this[key] = new DoceTurno.Navigation(this, publicOnly);
+      return this[key];
+    }
+
+    applyBusiness(business) {
+      this.staffNavigation = null;
+      this.customerNavigation = null;
+      const extensionWidth = business.premisesId === 'compact' ? 0 : 240;
+      this.width = DoceTurno.CONSTANTS.WORLD_WIDTH + extensionWidth;
+      this.building.w = 1800 + extensionWidth;
+      this.zones.find((zone) => zone.id === 'stock').w = 380 + extensionWidth;
+      this.floorAccent = DoceTurno.BUSINESS.cosmetics[business.floor]?.color || null;
+      this.stations.forEach((s) => {
+        if (s.type === 'table') s.owned = s.tableIndex <= business.tables;
+        if (Object.hasOwn(DoceTurno.BUSINESS.equipment, s.id)) {
+          s.owned = business.equipment.has(s.id);
+          s.enabled = s.owned;
+        }
+      });
+    }
+
+    setActiveTableCount(count, owned = 6) {
+      this.staffNavigation = null;
+      this.customerNavigation = null;
+      const clamped = DoceTurno.clamp(Math.trunc(count) || 1, 1, owned);
       this.stations.forEach((s) => {
         if (s.type === 'table') {
           s.enabled = s.tableIndex <= clamped;
@@ -365,11 +420,12 @@
       let best = null;
       let bestD = maxDist || 115;
       for (const s of this.stations) {
+        if (s.enabled === false) continue;
         const d1 = DoceTurno.dist(x, y, s.x, s.y);
         const d2 = s.interactPos ? DoceTurno.dist(x, y, s.interactPos.x, s.interactPos.y) : 999;
         const d3 = s.waiterInteractPos ? DoceTurno.dist(x, y, s.waiterInteractPos.x, s.waiterInteractPos.y) : 999;
         const d = Math.min(d1, d2, d3);
-        if (d < bestD) {
+        if (d < bestD && !this.getNavigation().hasWallBetween({ x, y }, s)) {
           bestD = d;
           best = s;
         }

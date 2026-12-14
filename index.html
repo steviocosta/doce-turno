@@ -53,7 +53,7 @@
       </div>
 
       <div class="hud-group hud-actions">
-        <div id="hud-tables-ctrl" class="tables-ctrl" title="Ajustar número de mesas ativas no salão (1 a 6)">
+        <div id="hud-tables-ctrl" class="tables-ctrl" title="Selecionar as mesas compradas que abrem no próximo turno">
           <button id="btn-tables-dec" class="mini-step-btn" aria-label="Reduzir mesas">−</button>
           <span id="hud-tables-val" class="tables-val">🪑 4/6</span>
           <button id="btn-tables-inc" class="mini-step-btn" aria-label="Aumentar mesas">+</button>
@@ -63,6 +63,7 @@
         <button id="btn-speed" class="icon-btn" title="Alternar velocidade (1x / 1.5x / 2x)">1x</button>
         <button id="btn-pause" class="icon-btn" title="Pausar (P)">⏸</button>
         <button id="btn-sound" class="icon-btn" title="Alternar som">🔊</button>
+        <button id="btn-view-settings" class="icon-btn" title="Câmera e áudio (O)" aria-label="Câmera e áudio">⚙</button>
         <button id="btn-menu" class="icon-btn" title="Menu Principal">☰</button>
       </div>
     </header>
@@ -70,11 +71,24 @@
     <!-- MAIN CANVAS STAGE -->
     <main id="stage-wrap">
       <canvas id="game-canvas" width="1280" height="720"></canvas>
+      <canvas id="first-person-canvas" class="hidden" aria-label="Confeitaria em primeira pessoa"></canvas>
+      <div id="first-person-hud" class="hidden">
+        <span class="aim-dot" aria-hidden="true"></span>
+        <span id="first-person-action"></span>
+        <span id="first-person-location"></span>
+        <button id="btn-overview" class="icon-btn" type="button">Visão geral · Esc</button>
+      </div>
 
       <!-- Floating Control Hint Overlay -->
       <div id="control-hint" class="control-hint hidden">
-        <span id="control-hint-text">Controlando: <strong>Clara</strong> • WASD/Setas mover • Espaço/E interagir • ESC soltar</span>
+        <span id="control-hint-text"></span>
+        <div id="training-hint" class="training-hint" role="status" aria-live="polite"></div>
       </div>
+
+      <section id="operation-alerts" class="operation-alerts hidden" aria-label="Gargalos do expediente">
+        <strong>Precisa de atenção</strong>
+        <div id="operation-alert-list"></div>
+      </section>
 
       <!-- Missing Ingredients Emergency Alert -->
       <button id="market-alert-btn" class="market-alert-btn hidden">
@@ -89,19 +103,20 @@
         <div class="title-card">
           <div class="title-logo">🍰</div>
           <h1>Doce Turno</h1>
-          <p class="title-sub">Simulador 2D de Gestão de Confeitaria Artesanal</p>
+          <p class="title-sub">Simulador de Gestão de Confeitaria Artesanal</p>
           <p class="title-desc">
-            Gerencie estoque, equipe e atendimento em tempo real. Deixe sua IA trabalhar ou assuma o controle direto (<code>1–4</code>, <code>WASD</code>, <code>Espaço/E</code>) para resolver gargalos e acelerar receitas no tempo certo!
+            Gerencie estoque, equipe e atendimento em tempo real. Deixe a equipe trabalhar ou assuma o controle direto (<code>1 a 7</code>, <code>WASD</code>, <code>Espaço/E</code>) para resolver gargalos e acelerar receitas no tempo certo!
           </p>
           <div class="title-buttons">
             <button id="btn-resume" class="btn btn-primary btn-lg hidden">▶ Voltar ao Jogo</button>
             <button id="btn-continue" class="btn btn-secondary btn-lg hidden">Continuar Jogo Salvo</button>
             <button id="btn-new-game" class="btn btn-accent btn-lg">Novo Jogo</button>
+            <button id="btn-title-view-settings" class="btn btn-secondary">Câmera e áudio</button>
           </div>
           <div id="save-preview" class="save-preview hidden"></div>
           <div class="title-tips">
-            <span><strong>1–4</strong> Assumir controle</span>
-            <span><strong>WASD / Setas</strong> Mover</span>
+            <span><strong>1 a 7</strong> Assumir controle</span>
+            <span><strong>WASD + mouse</strong> Andar e olhar</span>
             <span><strong>Espaço / E</strong> Interagir / Turbo QTE</span>
             <span><strong>ESC</strong> Devolver à IA</span>
           </div>
@@ -115,8 +130,9 @@
             <div>
               <h2 id="preshift-title">🌅 Preparação da Manhã — Dia 1</h2>
               <p id="preshift-subtitle" class="muted">Verifique a previsão do dia, reabasteça ingredientes e organize sua equipe.</p>
+              <p id="preshift-training" class="muted small hidden">Hoje os clientes chegam aos poucos. Acompanhe o primeiro café, do pedido ao caixa, com a equipe no automático.</p>
             </div>
-            <button id="btn-open-shop" class="btn btn-primary btn-lg">🔔 Abrir Confeitaria (07:00–20:00)</button>
+            <button id="btn-open-shop" class="btn btn-primary btn-lg">🔔 Abrir Confeitaria</button>
           </div>
 
           <div class="modal-tabs" role="tablist">
@@ -125,6 +141,7 @@
             <button class="tab-btn" data-tab="tab-hr">👥 Equipe &amp; RH</button>
             <button class="tab-btn" data-tab="tab-schedule">🕒 Escala, Folgas &amp; Férias</button>
             <button class="tab-btn" data-tab="tab-recipes">📖 Cardápio &amp; Preços</button>
+            <button class="tab-btn" data-tab="tab-business">Loja &amp; Patrimônio</button>
           </div>
 
           <div class="modal-body">
@@ -180,9 +197,19 @@
               <div class="info-card" style="margin-bottom:14px;">
                 <h3>📊 Cobertura Hora a Hora de Hoje (07:00 às 20:00)</h3>
                 <p class="muted small" style="margin-bottom:8px;">
-                  Cada funcionário trabalha no máximo <strong>8h/dia + 1h de almoço</strong>, tem <strong>1 folga semanal</strong> e direito a <strong>3 dias de férias</strong> a cada 30 dias trabalhados.
+                  A jornada regular é de <strong>8h + 1h de almoço</strong>. A equipe que fecha a loja recebe hora extra a 150% do valor da hora regular enquanto termina os atendimentos.
                 </p>
                 <div id="schedule-coverage-bar" class="coverage-strip"></div>
+                <p id="schedule-closing" class="muted small"></p>
+                <label class="schedule-field" for="schedule-closing-policy">
+                  <span>Equipe após fechar a entrada</span>
+                  <select id="schedule-closing-policy" class="hr-select" aria-describedby="schedule-closing-policy-help">
+                    <option value="peak">Reforço só nos picos</option>
+                    <option value="full">Equipe completa até o último cliente</option>
+                  </select>
+                </label>
+                <p id="schedule-closing-policy-help" class="muted small"></p>
+                <label class="small"><input type="checkbox" id="schedule-owner-on-peak"> Chamar o dono em reserva quando houver três ou mais clientes no fechamento</label>
                 <div id="schedule-warning" class="schedule-warning hidden"></div>
               </div>
               <div id="schedule-staff-list" class="schedule-grid"></div>
@@ -192,6 +219,10 @@
             <section id="tab-recipes" class="tab-panel hidden">
               <p class="muted">Reputação alta aumenta automaticamente o preço médio e as gorjetas dos clientes!</p>
               <div id="recipes-grid" class="recipes-grid"></div>
+            </section>
+            <section id="tab-business" class="tab-panel hidden">
+              <p id="business-message" class="small" role="status"></p>
+              <div id="business-panel" class="overview-grid"></div>
             </section>
           </div>
         </div>
@@ -208,7 +239,7 @@
           </div>
           <div class="modal-body" id="postshift-body"></div>
           <div class="modal-footer">
-            <span class="save-badge">💾 Progresso salvo automaticamente</span>
+            <span id="postshift-save-status" class="save-badge" role="status"></span>
             <button id="btn-next-day" class="btn btn-primary btn-lg">Avançar para o Próximo Dia ➡</button>
           </div>
         </div>
@@ -278,14 +309,35 @@
     </footer>
   </div>
 
+  <dialog id="view-settings" class="view-settings" aria-labelledby="view-settings-title">
+    <form method="dialog">
+      <h2 id="view-settings-title">Câmera e áudio</h2>
+      <label for="view-sensitivity">Sensibilidade do mouse <output id="view-sensitivity-value" for="view-sensitivity"></output></label>
+      <input id="view-sensitivity" type="range" min="25" max="200" step="5">
+      <label for="view-fov">Campo de visão vertical <output id="view-fov-value" for="view-fov"></output></label>
+      <input id="view-fov" type="range" min="55" max="95">
+      <label><input id="view-camera-bob" type="checkbox"> Balanço da câmera ao caminhar</label>
+      <label><input id="view-reduced-motion" type="checkbox"> Reduzir movimento da interface e da câmera</label>
+      <label for="effects-volume">Volume dos efeitos <output id="effects-volume-value" for="effects-volume"></output></label>
+      <input id="effects-volume" type="range" min="0" max="100" step="5">
+      <label for="ambience-volume">Volume da ambiência <output id="ambience-volume-value" for="ambience-volume"></output></label>
+      <input id="ambience-volume" type="range" min="0" max="100" step="5">
+      <button class="btn btn-primary" value="close">Fechar</button>
+    </form>
+  </dialog>
+
   <!-- Modular Game Scripts (ordered for zero-build file:// & http:// compatibility) -->
   <script src="js/constants.js"></script>
+  <script src="js/business.js"></script>
   <script src="js/audio.js"></script>
   <script src="js/calendarSystem.js"></script>
   <script src="js/skillTreeSystem.js"></script>
   <script src="js/mapStations.js"></script>
+  <script src="js/navigation.js"></script>
   <script src="js/entities.js"></script>
   <script src="js/renderer.js"></script>
+  <script src="js/firstPersonModels.js"></script>
+  <script src="js/firstPersonView.js"></script>
   <script src="js/uiManager.js"></script>
   <script src="js/gameLoop.js"></script>
   <script src="js/main.js"></script>

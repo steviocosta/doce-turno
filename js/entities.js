@@ -25,9 +25,18 @@
       } else {
         this.id = 'staff_' + Date.now().toString(36) + '_' + nextEntityId++;
       }
-      this.name = data.name;
+      this.isOwner = data.isOwner === true;
+      this.ownerScheduled = this.isOwner && data.ownerScheduled === true;
+      this.name = this.isOwner
+        ? String(data.name || 'Dono da loja').replace(/[^\p{L}\p{N} .'-]/gu, '').trim().slice(0, 24) || 'Dono da loja'
+        : data.name;
       this.role = data.role || 'allrounder'; // allrounder | waiter | baker | cashier | stocker
       this.salary = data.salary || 45;
+      this.happiness = DoceTurno.clamp(Number.isFinite(data.happiness) ? data.happiness : 76, 0, 100);
+      this.careerRank = this.isOwner ? 0 : DoceTurno.clamp(Math.trunc(data.careerRank) || 0, 0, 2);
+      this.careerDays = Math.max(0, Math.trunc(data.careerDays) || 0);
+      this.unhappyDays = Math.max(0, Math.trunc(data.unhappyDays) || 0);
+      this.tipsTotal = Number.isFinite(data.tipsTotal) ? Math.max(0, data.tipsTotal) : 0;
 
       // Escala de trabalho (8h trabalhadas + 1h almoço), Folga Semanal e Férias
       const shifts = DoceTurno.CONSTANTS.SHIFTS;
@@ -57,6 +66,10 @@
       // Appearance
       this.hairColor = data.hairColor || DoceTurno.CONSTANTS.HAIR_COLORS[0];
       this.skinColor = data.skinColor || DoceTurno.CONSTANTS.SKIN_COLORS[0];
+      this.apronColor = null;
+      this.ownerCallShift = null;
+      this.overtimeHours = 0;
+      this.tipsToday = 0;
 
       // Runtime state
       const mods = DoceTurno.SkillTreeSystem.computeModifiers(this);
@@ -91,6 +104,10 @@
     }
 
     resetForNewShift(index, dayInfo) {
+      this.navigation = null;
+      this.ownerCallShift = null;
+      this.overtimeHours = 0;
+      this.tipsToday = 0;
       const mods = DoceTurno.SkillTreeSystem.computeModifiers(this);
       this.maxEnergy = 100 + mods.maxEnergyBonus;
       this.energy = this.maxEnergy;
@@ -113,14 +130,21 @@
       this.announcedLunch = false;
       this.announcedShiftEnd = false;
 
-      if (this.vacationDaysLeft > 0) {
+      if (this.isOwner && !this.ownerScheduled) {
+        this.isOffSite = true;
+        this.schedulePhase = 'reserve';
+        this.statusText = 'Dono disponível para ajudar';
+        return;
+      }
+
+      if (!this.isOwner && this.vacationDaysLeft > 0) {
         this.isOffSite = true;
         this.schedulePhase = 'vacation';
         this.statusText = `🌴 De Férias (${this.vacationDaysLeft}d)`;
         return;
       }
 
-      if (dayInfo && dayInfo.weekdayIdx === this.dayOffWeekday) {
+      if (!this.isOwner && dayInfo && dayInfo.weekdayIdx === this.dayOffWeekday) {
         this.isOffSite = true;
         this.schedulePhase = 'day_off';
         this.statusText = '🏖️ Folga semanal';
@@ -145,7 +169,7 @@
       const spawns = {
         waiter: { x: 430, y: 380 },
         baker: { x: 1195, y: 415 },
-        cashier: { x: 1326, y: 800 },
+        cashier: { x: 1245, y: 866 },
         stocker: { x: 1665, y: 460 },
         allrounder: { x: 760, y: 360 }
       };
@@ -155,7 +179,7 @@
     }
 
     getShiftConfig() {
-      return DoceTurno.CONSTANTS.SHIFTS[this.shiftId] || DoceTurno.CONSTANTS.SHIFTS.morning;
+      return this.ownerCallShift || DoceTurno.CONSTANTS.SHIFTS[this.shiftId] || DoceTurno.CONSTANTS.SHIFTS.morning;
     }
 
     setShift(shiftId) {
@@ -168,38 +192,46 @@
     }
 
     isOffToday(dayInfo) {
+      if (this.isOwner) return this.ownerScheduled || this.ownerCallShift ? null : 'reserve';
       if (this.vacationDaysLeft > 0) return 'vacation';
       if (dayInfo && dayInfo.weekdayIdx === this.dayOffWeekday) return 'day_off';
       return null;
     }
 
     canTakeVacation() {
-      return this.vacationDaysLeft === 0 && this.daysWorkedSinceVacation >= 30;
+      return !this.isOwner && this.vacationDaysLeft === 0 && this.daysWorkedSinceVacation >= 30;
     }
 
     isOverdueVacation() {
-      return this.vacationDaysLeft === 0 && this.daysWorkedSinceVacation >= 45;
+      return !this.isOwner && this.vacationDaysLeft === 0 && this.daysWorkedSinceVacation >= 45;
     }
 
     isAvailableForControl() {
-      return !this.marketRun && this.schedulePhase === 'working' && !this.isOffSite;
+      return !this.marketRun && ['working', 'overtime'].includes(this.schedulePhase) && !this.isOffSite;
     }
 
     getModifiers() {
       return DoceTurno.SkillTreeSystem.computeModifiers(this);
     }
 
-    getCarryCapacity() {
-      return this.getModifiers().carryCapacity;
+    getCarryCapacity(isManual = false) {
+      return isManual ? 1 + this.getModifiers().manualCarryBonus : 1;
+    }
+
+    getTurboWindow(job) {
+      const bonus = this.getModifiers().turboWindowBonus;
+      return { start: job.qteStart - bonus, end: job.qteEnd + bonus };
     }
 
     getEffectiveSalary() {
+      if (this.isOwner) return 0;
       const levelMult = 1 + (this.level - 1) * 0.08;
       const skillPremium = this.unlockedSkills.length * 3;
-      return Math.round(this.salary * levelMult + skillPremium);
+      return Math.round(this.salary * levelMult + skillPremium + this.careerRank * 8);
     }
 
     getPerformanceBonus() {
+      if (this.isOwner) return 0;
       if (this.tasksCompletedToday < 6 || this.errorsToday >= 2) return 0;
       let bonus = Math.round((this.tasksCompletedToday - 5) * 1.5);
       if (this.errorsToday === 0 && this.tasksCompletedToday >= 7) {
@@ -221,6 +253,8 @@
     getWorkSpeed(isPossessed, taskZone) {
       const mods = this.getModifiers();
       let mult = (0.72 + this.baseSpeed * 0.038) * mods.workSpeedMult;
+      if (taskZone === 'hall') mult *= 1 + mods.hallSpeedBonus;
+      if (taskZone === 'kitchen') mult *= 1 + mods.kitchenSpeedBonus;
       if (this.energy < 20) mult *= 0.68;
       else if (this.energy < 45) mult *= 0.86;
       if (this.isOverdueVacation()) mult *= 0.85; // Fadiga por férias vencidas (> 45 dias trabalhados)
@@ -233,7 +267,7 @@
         if (this.matchesZone(taskZone)) {
           mult *= 1.10;
         } else {
-          mult *= Math.min(0.92, 0.55 + mods.offRoleBonus);
+          mult *= 0.55;
         }
       }
       return Math.min(1.65, mult);
@@ -338,11 +372,19 @@
         if (this.alertTimer === 0) this.alertText = '';
       }
 
-      if (this.schedulePhase === 'day_off' || this.schedulePhase === 'vacation') {
+      if (['day_off', 'vacation', 'reserve'].includes(this.schedulePhase)) {
         this.isOffSite = true;
         this.vx = 0;
         this.vy = 0;
         return;
+      }
+
+      const hour = game.getCurrentGameHour();
+      const shift = this.getShiftConfig();
+      const overtime = hour >= shift.endHour && game.canWorkOvertime(this);
+      if (overtime) {
+        this.schedulePhase = 'overtime';
+        this.overtimeHours += Math.min(dt * game.gameHoursPerSecond(), hour - shift.endHour);
       }
 
       if (this.marketRun) {
@@ -355,9 +397,6 @@
       }
 
       // Controle da jornada de 8h + 1h de almoço
-      const hour = game.getCurrentGameHour();
-      const shift = this.getShiftConfig();
-
       if (hour < shift.startHour) {
         this.isOffSite = true;
         this.schedulePhase = 'before_shift';
@@ -383,17 +422,18 @@
       }
 
       // Encerrou as 8h de trabalho (chegou no horário de saída)
-      if (hour >= shift.endHour) {
+      if (hour >= shift.endHour && !overtime) {
         if (game.possessedStaffId === this.id) game.possessedStaffId = null;
         this.aiTask = null;
         if (this.schedulePhase !== 'after_shift') {
+          if (this.schedulePhase !== 'leaving_shift') this.handoffCarrying(game);
           this.schedulePhase = 'leaving_shift';
           this.statusText = 'Encerrando turno (8h)';
           if (!this.announcedShiftEnd) {
             this.announcedShiftEnd = true;
             game.ui.toast(`🕗 ${this.name} completou 8h de trabalho e encerrou o turno.`, 'info');
           }
-          if (this.moveToward(game.map.exit.x, game.map.exit.y, dt, game)) {
+          if (this.moveToward(game.map.staffExit.x, game.map.staffExit.y, dt, game)) {
             this.schedulePhase = 'after_shift';
             this.isOffSite = true;
             this.vx = 0;
@@ -409,7 +449,7 @@
       }
 
       // Horário de Almoço (1h de pausa obrigatória)
-      if (hour >= this.lunchHour && hour < this.lunchHour + 1) {
+      if (!overtime && !this.ownerCallShift && hour >= this.lunchHour && hour < this.lunchHour + 1) {
         if (game.possessedStaffId === this.id) {
           game.possessedStaffId = null;
           game.ui.updateTopHud();
@@ -456,7 +496,7 @@
       const mr = this.marketRun;
       if (mr.phase === 'going') {
         this.statusText = 'Indo ao Mercado';
-        if (this.moveToward(game.map.exit.x, game.map.exit.y, dt, game)) {
+        if (this.moveToward(game.map.staffExit.x, game.map.staffExit.y, dt, game)) {
           mr.phase = 'shopping';
           this.isOffSite = true;
           this.vx = 0;
@@ -471,8 +511,8 @@
         if (mr.timer <= 0) {
           mr.phase = 'returning';
           this.isOffSite = false;
-          this.x = game.map.exit.x;
-          this.y = game.map.exit.y;
+          this.x = game.map.staffExit.x;
+          this.y = game.map.staffExit.y;
           this.statusText = 'Voltando c/ compras';
         }
         return;
@@ -504,6 +544,18 @@
       }
     }
 
+    handoffCarrying(game) {
+      const pass = game.map.getStation('pass_counter');
+      for (const item of this.carrying) {
+        if (item.kind === 'crate') {
+          game.depotStock[item.ingredient] += item.amount;
+        } else {
+          pass.items.push(item);
+        }
+      }
+      this.carrying = [];
+    }
+
     updateManual(dt, game) {
       const input = game.input;
       let dx = 0;
@@ -514,18 +566,29 @@
       if (input.down) dy += 1;
 
       const speed = this.getMoveSpeed(true);
+      const view = game.getFirstPersonStaff() === this ? game.firstPerson : null;
       if (dx !== 0 || dy !== 0) {
         const len = Math.hypot(dx, dy);
         dx /= len;
         dy /= len;
+        if (view) {
+          const cos = Math.cos(view.yaw);
+          const sin = Math.sin(view.yaw);
+          [dx, dy] = [-sin * dx - cos * dy, cos * dx - sin * dy];
+        }
         this.vx = dx * speed;
         this.vy = dy * speed;
-        const next = game.map.clampPosition(this.x + this.vx * dt, this.y + this.vy * dt, 18);
+        const next = view
+          ? view.move(this, this.vx * dt, this.vy * dt)
+          : game.map.getNavigation().move(this, this.vx * dt, this.vy * dt);
+        const moving = next.x !== this.x || next.y !== this.y;
+        this.vx = moving && dt > 0 ? (next.x - this.x) / dt : 0;
+        this.vy = moving && dt > 0 ? (next.y - this.y) / dt : 0;
         this.x = next.x;
         this.y = next.y;
-        this.state = 'moving';
+        this.state = moving ? 'moving' : 'idle';
         this.statusText = 'Controle Manual';
-        this.drainEnergy(dt * 0.7, !!game.dayInfo.holiday);
+        if (moving) this.drainEnergy(dt * 0.7, !!game.dayInfo.holiday);
       } else {
         this.vx = 0;
         this.vy = 0;
@@ -542,11 +605,11 @@
       }
 
       // Se estiver ao lado de uma estação ativa, trabalha continuamente (anotando pedido, cozinhando, caixa ou limpando)
-      const near = game.map.findNearestStation(this.x, this.y, 108);
+      const near = view ? view.getTarget(this) : game.map.findNearestStation(this.x, this.y, 108);
       if (near) {
         if (near.activeJob && near.activeJob.progress < 1) {
           const boost = this.getWorkSpeed(true, 'kitchen');
-          near.activeJob.progress = Math.min(1, near.activeJob.progress + (dt * boost) / near.activeJob.duration);
+          game.advanceProduction(near, (dt * boost) / near.activeJob.duration);
           near.activeJob.attended = true;
           this.state = 'working';
           const offTag = this.role !== 'allrounder' && !this.matchesZone('kitchen') ? ' (fora do setor)' : '';
@@ -566,7 +629,8 @@
     }
 
     triggerManualInteract(game) {
-      const near = game.map.findNearestStation(this.x, this.y, 118);
+      const view = game.getFirstPersonStaff() === this ? game.firstPerson : null;
+      const near = view ? view.getTarget(this) : game.map.findNearestStation(this.x, this.y, 118);
       if (!near) {
         this.showAlert('Aproxime-se de uma estação');
         return;
@@ -575,29 +639,33 @@
       // 1) QTE Turbo se estação está trabalhando
       if (near.activeJob && near.activeJob.progress < 1) {
         const job = near.activeJob;
-        if (!job.qteUsed && job.progress >= job.qteStart && job.progress <= job.qteEnd) {
+        if (game.getProductionState(near, this) === 'turbo') {
           job.qteUsed = true;
-          job.progress = Math.min(1, job.progress + 0.42);
           job.noErrorGuaranteed = true;
+          game.advanceProduction(near, 0.42);
           game.sound.playQteBoost();
           game.spawnParticles(near.x, near.y - 24, '#f4c152', 10, 'star');
           game.spawnFloatingText(near.x, near.y - 36, '⚡ TURBO! +42%', '#f4c152');
           this.recordSuccess(game, 6);
           return;
         }
-        // Pequeno impulso manual mesmo fora da janela QTE
-        job.progress = Math.min(1, job.progress + 0.08);
-        game.sound.playClick();
+        if (!view) {
+          game.advanceProduction(near, 0.08);
+          game.sound.playClick();
+        }
         return;
       }
 
       // 2) Recolher item pronto de uma estação de produção
       if (near.activeJob && near.activeJob.progress >= 1) {
-        if (this.carrying.length >= this.getCarryCapacity()) {
+        if (this.carrying.length >= this.getCarryCapacity(true)) {
           this.showAlert('Mãos cheias!');
           return;
         }
-        this.collectFromProductionStation(game, near);
+        const item = this.collectFromProductionStation(game, near);
+        if (item && view) {
+          view.playItemTransfer(game, 'pick', item, near, this.carrying.length - 1, this.carrying.length);
+        }
         return;
       }
 
@@ -614,47 +682,47 @@
         if (near.occupantId) {
           const cust = game.customers.find((c) => c.id === near.occupantId);
           if (cust && cust.state === 'waiting_order') {
-            cust.orderProgress = Math.min(1, (cust.orderProgress || 0) + 0.45);
-            game.sound.playClick();
-            if (cust.orderProgress >= 1) {
-              this.takeCustomerOrder(game, cust);
-            }
+            this.takeCustomerOrder(game, cust);
             return;
           }
           if (cust && cust.state === 'waiting_food') {
             const idx = this.carrying.findIndex(
-              (item) => item.kind === 'dish' && item.recipeId === cust.desiredRecipeId
+              (item) => item.kind === 'dish' && item.orderId === cust.orderId
             );
             if (idx !== -1) {
               const dish = this.carrying.splice(idx, 1)[0];
               this.deliverDishToCustomer(game, cust, dish);
+              view?.playItemTransfer(game, 'place', dish, near, idx, this.carrying.length + 1);
               return;
             } else {
-              this.showAlert(`Precisa de ${DoceTurno.CONSTANTS.RECIPES[cust.desiredRecipeId].short}`);
+              this.showAlert(`Falta o pedido desta mesa: ${DoceTurno.CONSTANTS.RECIPES[cust.desiredRecipeId].short}`);
               return;
             }
           }
         }
       }
 
-      // 4) Balcão de Passagem (Depositar doce pronto ou Pegar doce pronto)
+      // 4) Balcão de Passagem (deixar ou recolher preparos)
       if (near.type === 'pass_counter') {
-        const dishIdx = this.carrying.findIndex((i) => i.kind === 'dish');
-        if (dishIdx !== -1 && near.items.length < 6) {
-          const item = this.carrying.splice(dishIdx, 1)[0];
+        const prepIndex = this.carrying.findIndex((i) => i.kind === 'dish' || i.kind === 'partial');
+        if (prepIndex !== -1 && near.items.length < 6) {
+          const item = this.carrying.splice(prepIndex, 1)[0];
           near.items.push(item);
+          view?.playItemTransfer(game, 'place', item, near, prepIndex, this.carrying.length + 1, near.items.length - 1);
           game.sound.playSuccess();
-          game.spawnFloatingText(near.x, near.y - 25, 'Pronto na passagem!', '#5ec28c');
+          game.spawnFloatingText(near.x, near.y - 25,
+            item.kind === 'dish' ? 'Pedido na passagem' : 'Etapa guardada na passagem', '#5ec28c');
           return;
         }
-        if (near.items.length > 0 && this.carrying.length < this.getCarryCapacity()) {
+        if (near.items.length > 0 && this.carrying.length < this.getCarryCapacity(true)) {
           // Prioriza item cujo cliente está esperando
           let pickIdx = near.items.findIndex((it) =>
-            game.customers.some((c) => c.state === 'waiting_food' && c.desiredRecipeId === it.recipeId)
+            game.customers.some((c) => c.state === 'waiting_food' && c.orderId === it.orderId)
           );
           if (pickIdx === -1) pickIdx = 0;
           const picked = near.items.splice(pickIdx, 1)[0];
           this.carrying.push(picked);
+          view?.playItemTransfer(game, 'pick', picked, near, this.carrying.length - 1, this.carrying.length, pickIdx);
           game.sound.playClick();
           return;
         }
@@ -662,16 +730,19 @@
 
       // 5) Depósito (Pegar caixa de reposição)
       if (near.type === 'depot') {
-        if (this.carrying.length >= this.getCarryCapacity()) {
+        if (this.carrying.length >= this.getCarryCapacity(true)) {
           this.showAlert('Mãos cheias!');
           return;
         }
-        const needed = game.getLowestBenchIngredient(true);
+        const marked = game.getOperationFocus()?.ingredientId;
+        const needsMarked = game.depotStock[marked] > 0 &&
+          game.kitchenBench[marked] < DoceTurno.CONSTANTS.INGREDIENTS[marked].benchMax;
+        const needed = needsMarked ? marked : game.getLowestBenchIngredient(true);
         if (!needed) {
           this.showAlert('Bancada cheia ou sem depósito!');
           return;
         }
-        const takeAmt = Math.min(4, game.depotStock[needed]);
+        const takeAmt = Math.min(4 + this.getModifiers().crateCapacityBonus, game.depotStock[needed]);
         game.depotStock[needed] -= takeAmt;
         this.carrying.push({ kind: 'crate', ingredient: needed, amount: takeAmt });
         game.sound.playClick();
@@ -690,6 +761,10 @@
           // Se sobrou, devolve ao depósito
           const leftover = crate.amount - added;
           if (leftover > 0) game.depotStock[crate.ingredient] += leftover;
+          if (added <= 0) {
+            this.showAlert('Bancada já abastecida');
+            return;
+          }
           game.sound.playSuccess();
           game.spawnFloatingText(near.x, near.y - 25, `✅ Reabastecido!`, '#65b5e8');
           this.recordSuccess(game, 9);
@@ -713,12 +788,10 @@
           return;
         }
 
-        // Senão busca um pedido pendente cuja etapa 0 seja esta estação
-        const order = game.orderQueue.find((o) => {
-          if (o.inProgress) return false;
-          const rec = DoceTurno.CONSTANTS.RECIPES[o.recipeId];
-          return rec.steps[0].stationType === near.type;
-        });
+        const pending = game.orderQueue.filter((o) =>
+          !o.inProgress && DoceTurno.CONSTANTS.RECIPES[o.recipeId].steps[0].stationType === near.type);
+        const priorityId = game.getOperationFocus()?.orderId;
+        const order = pending.find((o) => o.id === priorityId) || pending[0];
         if (order) {
           if (this.startProductionJob(game, near, order.recipeId, 0, order.id)) {
             order.inProgress = true;
@@ -730,7 +803,8 @@
       }
 
       // 8) Caixa Registradora (Impulso rápido de pagamento)
-      if (near.type === 'cashier' && game.cashierQueue.length > 0) {
+      if (near.type === 'cashier' && game.cashierQueue[0]?.state === 'waiting_pay') {
+        this.prepareCashierProgress(near, game.cashierQueue[0]);
         near.progress = Math.min(1, near.progress + 0.55);
         game.sound.playClick();
         if (near.progress >= 1) {
@@ -771,6 +845,7 @@
         id: orderId,
         customerId: cust.id,
         recipeId: cust.desiredRecipeId,
+        createdAt: game.shiftElapsed,
         inProgress: false
       });
       game.sound.playClick();
@@ -780,6 +855,7 @@
 
     deliverDishToCustomer(game, cust, dish) {
       cust.state = 'eating';
+      cust.servedByStaffId = this.id;
       cust.eatTimer = 7.8;
       cust.servedTipBonus = (dish.tipBonus || 0) + this.getModifiers().tipBonus;
       cust.servedPatienceRatio = cust.patience / cust.maxPatience;
@@ -858,6 +934,7 @@
         game.sound.playClick();
         this.recordSuccess(game, 6);
       }
+      return this.carrying[this.carrying.length - 1];
     }
 
     processCleanTable(dt, game, station, isPossessed) {
@@ -882,7 +959,8 @@
     }
 
     processCashierWork(dt, game, cashierStation, isPossessed) {
-      if (game.cashierQueue.length === 0) return;
+      if (game.cashierQueue[0]?.state !== 'waiting_pay') return;
+      this.prepareCashierProgress(cashierStation, game.cashierQueue[0]);
       const speed = this.getWorkSpeed(isPossessed, 'cashier');
       cashierStation.progress = Math.min(1, cashierStation.progress + (dt * speed) / 3.4);
       this.state = 'working';
@@ -894,8 +972,17 @@
       }
     }
 
+    prepareCashierProgress(station, customer) {
+      if (station.processingCustomerId !== customer.id) {
+        station.processingCustomerId = customer.id;
+        station.progress = 0;
+      }
+    }
+
     finishCashierPayment(game, cashierStation) {
+      if (game.cashierQueue[0]?.state !== 'waiting_pay') return;
       cashierStation.progress = 0;
+      cashierStation.processingCustomerId = null;
       const cust = game.cashierQueue.shift();
       if (!cust) return;
       game.completeCustomerPayment(cust, this);
@@ -903,8 +990,9 @@
 
     /* ---------------- FINITE STATE MACHINE AI ---------------- */
     updateAI(dt, game) {
+      if (game.closing && this.aiTask?.type === 'rest') this.aiTask = null;
       // Se exausto (< 14 energia), vai descansar na área de descanso
-      if (!this.aiTask && this.energy < 14 && this.carrying.length === 0) {
+      if (!game.closing && !this.aiTask && this.energy < 14 && this.carrying.length === 0) {
         this.aiTask = { type: 'rest' };
       }
 
@@ -931,8 +1019,10 @@
           this.recoverEnergy(dt * 0.18);
           return;
         }
-        // Delay de decisão da IA (controlar manualmente elimina esse atraso!)
-        this.aiThinkCooldown = Math.max(0.22, 0.72 - this.level * 0.05);
+        // A equipe reavalia quando fica livre. Picos exigem mais triagem, sobretudo sem experiência.
+        const busy = game.cashierQueue.length >= 2 || game.orderQueue.length >= 3;
+        const experience = Math.min(0.45, (this.level - 1) * 0.045);
+        this.aiThinkCooldown = 0.9 - experience + (busy ? 0.55 : 0);
         this.aiTask = this.pickBestAITask(game);
         if (!this.aiTask) {
           this.state = 'idle';
@@ -954,18 +1044,18 @@
         if (first.kind === 'partial') {
           const rec = DoceTurno.CONSTANTS.RECIPES[first.recipeId];
           const step = rec.steps[first.stepIdx];
-          const st = game.map.getStationsByType(step.stationType).find((s) => !s.activeJob);
-          if (st && game.kitchenBench[step.ingredient] > 0) {
+          const st = this.findFreeProductionStation(step, game);
+          if (st) {
             return { type: 'continue_partial', stationId: st.id };
           }
-          return null;
+          return { type: 'place_on_pass', orderId: first.orderId };
         }
         if (first.kind === 'dish') {
           // Se for confeiteiro puro, coloca na passagem; senão entrega direto ao cliente
           const cust = game.customers.find(
-            (c) => c.state === 'waiting_food' && c.desiredRecipeId === first.recipeId && !game.isCustomerTargetedByOther(c.id, this.id)
+            (c) => c.state === 'waiting_food' && c.orderId === first.orderId && !game.isCustomerTargetedByOther(c.id, this.id)
           );
-          if (this.role === 'baker') {
+          if (this.role === 'baker' && !game.closing) {
             const pass = game.map.getStation('pass_counter');
             if (pass.items.length < 6) return { type: 'place_on_pass' };
           }
@@ -976,14 +1066,16 @@
         }
       }
 
-      const priorityList = this.getRoleTaskOrder();
+      const priorityList = game.closing
+        ? ['cashier', 'finish_station', 'pickup_pass', 'start_cook', 'attend_station', 'restock', 'take_order', 'clean_table']
+        : this.getRoleTaskOrder();
       for (const taskKind of priorityList) {
         const found = this.findTaskOfKind(taskKind, game);
         if (found) return found;
       }
 
       // Especialistas respeitam seu contrato; só cobrem outros setores em emergência crítica (com penalidade de velocidade)
-      if (this.role !== 'allrounder') {
+      if (this.role !== 'allrounder' && !game.closing) {
         const emergency = this.findEmergencyOffRoleTask(game);
         if (emergency) return emergency;
       }
@@ -995,7 +1087,7 @@
         case 'waiter':
           return ['pickup_pass', 'take_order', 'clean_table'];
         case 'baker':
-          return ['finish_station', 'start_cook', 'attend_station'];
+          return ['finish_station', 'pickup_pass', 'start_cook', 'attend_station'];
         case 'cashier':
           return ['cashier'];
         case 'stocker':
@@ -1030,7 +1122,8 @@
 
     findTaskOfKind(kind, game) {
       if (kind === 'cashier') {
-        if (game.cashierQueue.length > 0 && !game.isTaskClaimed('cashier', null, this.id)) {
+        const head = game.cashierQueue[0];
+        if (head && (!game.closing || head.state === 'waiting_pay') && !game.isTaskClaimed('cashier', null, this.id)) {
           return { type: 'cashier' };
         }
       }
@@ -1039,64 +1132,80 @@
         const pass = game.map.getStation('pass_counter');
         if (pass.items.length > 0 && this.carrying.length < this.getCarryCapacity()) {
           const dish = pass.items.find((it) =>
-            game.customers.some((c) => c.state === 'waiting_food' && c.desiredRecipeId === it.recipeId)
+            this.canCollectFromPass(it, game) &&
+            !game.isTaskClaimed('pickup_pass', it.orderId, this.id) &&
+            game.customers.some((c) => c.state === 'waiting_food' && c.orderId === it.orderId)
           );
-          if (dish && !game.isTaskClaimed('pickup_pass', dish.orderId, this.id)) {
+          if (dish) {
             return { type: 'pickup_pass', orderId: dish.orderId };
           }
         }
       }
 
       if (kind === 'take_order') {
-        const cust = game.customers.find(
+        const candidates = game.customers.filter(
           (c) => c.state === 'waiting_order' && !game.isTaskClaimed('take_order', c.id, this.id)
         );
+        const threshold = this.getModifiers().urgentOrderThreshold;
+        const cust = candidates.find((c) => c.patience / c.maxPatience < threshold) || candidates[0];
         if (cust) return { type: 'take_order', customerId: cust.id };
       }
 
       if (kind === 'finish_station') {
-        const st = game.map.stations.find(
-          (s) => s.activeJob && s.activeJob.progress >= 1 && !game.isTaskClaimed('finish_station', s.id, this.id)
-        );
-        if (st && this.carrying.length < this.getCarryCapacity()) {
-          return { type: 'finish_station', stationId: st.id };
-        }
+        if (this.carrying.length >= this.getCarryCapacity()) return null;
+        const st = game.findClosestStation(this, game.map.stations.filter(
+          (s) => s.activeJob && s.activeJob.progress >= 1 && !game.isProductionStationClaimed(s.id, this.id)
+        ));
+        if (st) return { type: 'finish_station', stationId: st.id };
       }
 
       if (kind === 'start_cook') {
         for (const order of game.orderQueue) {
-          if (order.inProgress) continue;
-          const rec = DoceTurno.CONSTANTS.RECIPES[order.recipeId];
-          const step0 = rec.steps[0];
-          const st = game.map.getStationsByType(step0.stationType).find((s) => !s.activeJob);
-          if (st && game.kitchenBench[step0.ingredient] > 0 && !game.isTaskClaimed('start_cook', order.id, this.id)) {
-            return { type: 'start_cook', orderId: order.id, stationId: st.id };
-          }
+          if (order.inProgress || game.isTaskClaimed('start_cook', order.id, this.id)) continue;
+          const step = DoceTurno.CONSTANTS.RECIPES[order.recipeId].steps[0];
+          const st = this.findFreeProductionStation(step, game);
+          if (st) return { type: 'start_cook', orderId: order.id, stationId: st.id };
         }
       }
 
       if (kind === 'attend_station') {
-        const st = game.map.stations.find(
-          (s) => s.activeJob && s.activeJob.progress < 1 && !game.isTaskClaimed('attend_station', s.id, this.id)
-        );
+        const st = game.findClosestStation(this, game.map.stations.filter(
+          (s) => s.activeJob && s.activeJob.progress < 1 && !game.isProductionStationClaimed(s.id, this.id)
+        ));
         if (st) return { type: 'attend_station', stationId: st.id };
       }
 
       if (kind === 'restock') {
-        const lowIng = game.getLowestBenchIngredient(false);
+        const lowIng = game.getUrgentRestockIngredient(this.id) ||
+          (game.closing ? null : game.getLowestBenchIngredient(false, this.getModifiers().restockThresholdBonus));
         if (lowIng && !game.isTaskClaimed('restock', lowIng, this.id)) {
           return { type: 'restock', ingredient: lowIng };
         }
       }
 
       if (kind === 'clean_table') {
-        const dirtyTable = game.map.stations.find(
+        if (game.closing && !game.entryQueue.length) return null;
+        const dirtyTable = game.findClosestStation(this, game.map.stations.filter(
           (s) => (s.type === 'table' || s.type === 'counter_seat') && s.dirty && !game.isTaskClaimed('clean_table', s.id, this.id)
-        );
+        ));
         if (dirtyTable) return { type: 'clean_table', stationId: dirtyTable.id };
       }
 
       return null;
+    }
+
+    findFreeProductionStation(step, game) {
+      if (game.kitchenBench[step.ingredient] <= 0) return null;
+      const free = game.map.getStationsByType(step.stationType).filter((station) =>
+        !station.activeJob && !game.isProductionStationClaimed(station.id, this.id));
+      return game.findClosestStation(this, free);
+    }
+
+    canCollectFromPass(item, game) {
+      if (item.kind !== 'partial') return this.role !== 'baker' || game.closing;
+      if (this.role !== 'baker' && this.role !== 'allrounder' && !game.closing) return false;
+      const step = DoceTurno.CONSTANTS.RECIPES[item.recipeId].steps[item.stepIdx];
+      return Boolean(this.findFreeProductionStation(step, game));
     }
 
     executeAITask(dt, game) {
@@ -1128,13 +1237,15 @@
       if (t.type === 'pickup_pass') {
         const pass = game.map.getStation('pass_counter');
         const idx = pass.items.findIndex((i) => i.orderId === t.orderId);
-        if (idx === -1 || this.carrying.length >= this.getCarryCapacity()) {
+        if (idx === -1 || !this.canCollectFromPass(pass.items[idx], game) || this.carrying.length >= this.getCarryCapacity()) {
           this.aiTask = null;
           return;
         }
         const pos = this.role === 'baker' ? pass.interactPos : pass.waiterInteractPos;
         if (this.moveToward(pos.x, pos.y, dt, game)) {
-          const item = pass.items.splice(idx, 1)[0];
+          const currentIdx = pass.items.findIndex((i) => i.orderId === t.orderId);
+          if (currentIdx === -1) { this.aiTask = null; return; }
+          const item = pass.items.splice(currentIdx, 1)[0];
           this.carrying.push(item);
           game.sound.playClick();
           this.aiTask = null;
@@ -1144,13 +1255,13 @@
 
       if (t.type === 'place_on_pass') {
         const pass = game.map.getStation('pass_counter');
-        const dishIdx = this.carrying.findIndex((i) => i.kind === 'dish');
-        if (dishIdx === -1 || pass.items.length >= 6) {
+        const index = this.carrying.findIndex((item) => t.orderId ? item.orderId === t.orderId : item.kind === 'dish');
+        if (index === -1 || (!t.orderId && pass.items.length >= 6)) {
           this.aiTask = null;
           return;
         }
         if (this.moveToward(pass.interactPos.x, pass.interactPos.y, dt, game)) {
-          const item = this.carrying.splice(dishIdx, 1)[0];
+          const item = this.carrying.splice(index, 1)[0];
           pass.items.push(item);
           game.sound.playSuccess();
           this.aiTask = null;
@@ -1160,7 +1271,7 @@
 
       if (t.type === 'deliver_dish') {
         const cust = game.customers.find((c) => c.id === t.customerId && c.state === 'waiting_food');
-        const dishIdx = this.carrying.findIndex((i) => i.kind === 'dish' && (!cust || i.recipeId === cust.desiredRecipeId));
+        const dishIdx = this.carrying.findIndex((i) => i.kind === 'dish' && i.orderId === cust?.orderId);
         if (!cust || dishIdx === -1) { this.aiTask = null; return; }
         const seat = game.map.getStation(cust.seatId);
         const target = seat ? seat.interactPos : { x: cust.x, y: cust.y + 30 };
@@ -1212,7 +1323,7 @@
         }
         if (this.moveToward(st.interactPos.x, st.interactPos.y, dt, game)) {
           const speed = this.getWorkSpeed(false, 'kitchen');
-          st.activeJob.progress = Math.min(1, st.activeJob.progress + (dt * speed) / st.activeJob.duration);
+          game.advanceProduction(st, (dt * speed) / st.activeJob.duration);
           st.activeJob.attended = true;
           this.state = 'working';
           this.statusText = `Preparando (${st.label})`;
@@ -1223,7 +1334,10 @@
 
       if (t.type === 'finish_station') {
         const st = game.map.getStation(t.stationId);
-        if (!st || !st.activeJob || st.activeJob.progress < 1) { this.aiTask = null; return; }
+        if (!st || !st.activeJob || st.activeJob.progress < 1 || this.carrying.length >= this.getCarryCapacity()) {
+          this.aiTask = null;
+          return;
+        }
         if (this.moveToward(st.interactPos.x, st.interactPos.y, dt, game)) {
           this.collectFromProductionStation(game, st);
           this.aiTask = null;
@@ -1235,7 +1349,7 @@
         const depot = game.map.getStation('depot');
         if (game.depotStock[t.ingredient] <= 0) { this.aiTask = null; return; }
         if (this.moveToward(depot.interactPos.x, depot.interactPos.y, dt, game)) {
-          const takeAmt = Math.min(4, game.depotStock[t.ingredient]);
+          const takeAmt = Math.min(4 + this.getModifiers().crateCapacityBonus, game.depotStock[t.ingredient]);
           if (takeAmt > 0) {
             game.depotStock[t.ingredient] -= takeAmt;
             this.carrying.push({ kind: 'crate', ingredient: t.ingredient, amount: takeAmt });
@@ -1260,7 +1374,7 @@
           if (crate.amount - added > 0) game.depotStock[crate.ingredient] += crate.amount - added;
           game.sound.playSuccess();
           game.spawnFloatingText(bench.x, bench.y - 24, `📦 +${added} ${DoceTurno.CONSTANTS.INGREDIENTS[crate.ingredient].icon}`, '#65b5e8');
-          this.recordSuccess(game, 9);
+          if (added > 0) this.recordSuccess(game, 9);
           this.aiTask = null;
         }
         return;
@@ -1278,21 +1392,17 @@
     }
 
     moveToward(tx, ty, dt, game) {
-      const dx = tx - this.x;
-      const dy = ty - this.y;
-      const d = Math.hypot(dx, dy);
-      if (d <= 8) {
+      const next = game.map.getNavigation().advance(this, { x: tx, y: ty }, this.getMoveSpeed(false) * dt);
+      this.vx = dt > 0 ? (next.x - this.x) / dt : 0;
+      this.vy = dt > 0 ? (next.y - this.y) / dt : 0;
+      this.x = next.x;
+      this.y = next.y;
+      if (next.arrived) {
         this.vx = 0;
         this.vy = 0;
         return true;
       }
-      const speed = this.getMoveSpeed(false);
-      this.vx = (dx / d) * speed;
-      this.vy = (dy / d) * speed;
-      const step = Math.min(d, speed * dt);
-      const next = game.map.clampPosition(this.x + (dx / d) * step, this.y + (dy / d) * step, 18);
-      this.x = next.x;
-      this.y = next.y;
+      if (!this.vx && !this.vy) return false;
       this.state = 'moving';
       this.statusText = 'Em movimento';
       this.drainEnergy(dt * 0.55, !!game.dayInfo.holiday);
@@ -1302,6 +1412,13 @@
     serialize() {
       return {
         id: this.id,
+        isOwner: this.isOwner,
+        ownerScheduled: this.ownerScheduled,
+        happiness: this.happiness,
+        careerRank: this.careerRank,
+        careerDays: this.careerDays,
+        unhappyDays: this.unhappyDays,
+        tipsTotal: this.tipsTotal,
         name: this.name,
         role: this.role,
         shiftId: this.shiftId,
@@ -1338,6 +1455,8 @@
       this.targetY = data.y;
       this.speed = 76 + Math.random() * 14;
       this.walkPhase = 0;
+      this.vx = 0;
+      this.vy = 0;
 
       this.shirtColor = data.shirtColor || '#6c8ebf';
       this.hairColor = data.hairColor || DoceTurno.CONSTANTS.HAIR_COLORS[Math.floor(Math.random() * 6)];
@@ -1357,17 +1476,8 @@
     }
 
     update(dt, game) {
-      // Movimento até o alvo
-      const dx = this.targetX - this.x;
-      const dy = this.targetY - this.y;
-      const d = Math.hypot(dx, dy);
-      if (d > 4) {
-        const step = Math.min(d, this.speed * dt);
-        this.x += (dx / d) * step;
-        this.y += (dy / d) * step;
-        this.walkPhase += dt * 9;
-      }
-
+      this.vx = 0;
+      this.vy = 0;
       if (this.state === 'queued') {
         const seat = game.map.getFreeSeat();
         if (seat && game.cashierQueue.length < 4) {
@@ -1380,12 +1490,13 @@
           if (qIdx !== -1) game.entryQueue.splice(qIdx, 1);
           return;
         }
+        this.walkToTarget(dt, game);
         this.drainPatience(dt * 0.82, game);
         return;
       }
 
       if (this.state === 'walking_to_seat') {
-        if (d <= 5) {
+        if (this.walkToTarget(dt, game)) {
           this.state = 'waiting_order';
         }
         return;
@@ -1424,17 +1535,27 @@
           const spot = game.map.cashierQueueSpots[Math.min(idx, game.map.cashierQueueSpots.length - 1)];
           this.targetX = spot.x;
           this.targetY = spot.y;
-          if (d <= 6) this.state = 'waiting_pay';
+          this.state = this.walkToTarget(dt, game) ? 'waiting_pay' : 'walking_to_cashier';
         }
         this.drainPatience(dt * 0.76, game);
         return;
       }
 
       if (this.state === 'leaving_happy' || this.state === 'leaving_angry') {
-        if (d <= 8) {
+        if (this.walkToTarget(dt, game)) {
           this.removed = true;
         }
       }
+    }
+
+    walkToTarget(dt, game) {
+      const next = game.map.getNavigation(true).advance(this, { x: this.targetX, y: this.targetY }, this.speed * dt);
+      this.vx = dt > 0 ? (next.x - this.x) / dt : 0;
+      this.vy = dt > 0 ? (next.y - this.y) / dt : 0;
+      if (this.x !== next.x || this.y !== next.y) this.walkPhase += dt * 9;
+      this.x = next.x;
+      this.y = next.y;
+      return next.arrived;
     }
 
     drainPatience(amount, game) {
@@ -1460,6 +1581,13 @@
       if (this.orderId) {
         const oIdx = game.orderQueue.findIndex((o) => o.id === this.orderId);
         if (oIdx !== -1) game.orderQueue.splice(oIdx, 1);
+        for (const station of game.map.stations) {
+          if (station.activeJob?.orderId === this.orderId) station.activeJob = null;
+          if (station.items) station.items = station.items.filter((item) => item.orderId !== this.orderId);
+        }
+        for (const staff of game.staff) {
+          staff.carrying = staff.carrying.filter((item) => item.orderId !== this.orderId);
+        }
       }
 
       this.state = 'leaving_angry';

@@ -4,13 +4,20 @@
   const DoceTurno = (global.DoceTurno = global.DoceTurno || {});
 
   const SHIRT_COLORS = ['#5b8fb9', '#c86d51', '#7d9d6c', '#9c7ca5', '#d99b52', '#528f8c', '#b85d79'];
+  const IN_SERVICE = new Set(['queued', 'walking_to_seat', 'waiting_order', 'waiting_food', 'eating', 'walking_to_cashier', 'waiting_pay']);
+  const PRODUCTION_TASKS = new Set(['start_cook', 'continue_partial', 'attend_station', 'finish_station']);
+  const VIEW_SETTINGS_KEY = 'doce_turno_view_settings';
 
   class GameLoop {
-    constructor(canvas) {
+    constructor(canvas, firstPersonCanvas) {
       this.canvas = canvas;
       this.sound = new DoceTurno.SoundManager();
       this.map = new DoceTurno.MapSystem();
       this.renderer = new DoceTurno.Renderer(canvas);
+      this.viewSettings = this.loadViewSettings();
+      this.sound.settings = this.viewSettings;
+      this.firstPerson = firstPersonCanvas ? new DoceTurno.FirstPersonView(firstPersonCanvas, this.map) : null;
+      if (this.firstPerson) this.firstPerson.settings = this.viewSettings;
       this.calendar = new DoceTurno.CalendarSystem(1);
 
       this.phase = 'title'; // title | preshift | shift | postshift | gameover
@@ -19,8 +26,10 @@
 
       this.money = DoceTurno.CONSTANTS.STARTING_MONEY;
       this.reputation = DoceTurno.CONSTANTS.STARTING_REPUTATION;
-      this.activeTables = 4; // 1 a 6 mesas ativas
-      this.map.setActiveTableCount(this.activeTables);
+      this.business = new DoceTurno.Business();
+      this.activeTables = 1;
+      this.map.applyBusiness(this.business);
+      this.map.setActiveTableCount(this.activeTables, this.business.tables);
       this.dayInfo = this.calendar.getDayInfo();
 
       this.depotStock = {};
@@ -35,7 +44,9 @@
       this.particles = [];
 
       this.possessedStaffId = null;
+      this.operationFocus = null;
       this.shiftElapsed = 0;
+      this.closing = false;
       this.spawnTimer = 0;
 
       // Câmera suave (overview panorâmico ou follow imersivo no personagem controlado)
@@ -67,8 +78,132 @@
         stockSpent: 0,
         servedCount: 0,
         complaintsCount: 0,
+        closingCustomers: 0,
+        closingReleased: 0,
+        closingSales: 0,
+        closingComplaints: 0,
         repStart: this.reputation
       };
+    }
+
+    loadViewSettings() {
+      let saved;
+      try {
+        saved = JSON.parse(localStorage.getItem(VIEW_SETTINGS_KEY));
+      } catch {
+        saved = null;
+      }
+      return {
+        sensitivity: DoceTurno.clamp(Number.isFinite(saved?.sensitivity) ? saved.sensitivity : 100, 25, 200),
+        fieldOfView: DoceTurno.clamp(Number.isFinite(saved?.fieldOfView) ? saved.fieldOfView : 70, 55, 95),
+        effectsVolume: DoceTurno.clamp(Number.isFinite(saved?.effectsVolume) ? saved.effectsVolume : 100, 0, 100),
+        ambienceVolume: DoceTurno.clamp(Number.isFinite(saved?.ambienceVolume) ? saved.ambienceVolume : 55, 0, 100),
+        cameraBob: saved?.cameraBob === true,
+        reducedMotion: typeof saved?.reducedMotion === 'boolean'
+          ? saved.reducedMotion : Boolean(global.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+      };
+    }
+
+    saveViewSettings() {
+      try {
+        localStorage.setItem(VIEW_SETTINGS_KEY, JSON.stringify(this.viewSettings));
+      } catch {
+        // Os ajustes continuam válidos para esta sessão.
+      }
+    }
+
+    get owner() {
+      return this.staff.find((s) => s.isOwner);
+    }
+
+    ensureOwner() {
+      if (this.owner) return;
+      this.staff.push(new DoceTurno.StaffEntity({
+        id: 'shop_owner', name: 'Dono da loja', isOwner: true, role: 'allrounder',
+        baseSpeed: 6, basePrecision: 6, baseStamina: 6
+      }));
+    }
+
+    applyBusiness() {
+      this.map.applyBusiness(this.business);
+      this.activeTables = this.map.setActiveTableCount(this.activeTables, this.business.tables);
+      this.owner.apronColor = DoceTurno.BUSINESS.cosmetics[this.business.apron]?.color || null;
+    }
+
+    promoteStaff(staff) {
+      if (this.phase !== 'preshift' || !this.canPromoteStaff(staff)) return false;
+      staff.careerRank += 1;
+      staff.happiness = Math.min(100, staff.happiness + 12);
+      this.saveGame();
+      return true;
+    }
+
+    canPromoteStaff(staff) {
+      if (!staff || staff.isOwner) return false;
+      const rank = DoceTurno.BUSINESS.ranks[staff.careerRank + 1];
+      return Boolean(rank && staff.level >= rank.level && staff.careerDays >= rank.days && staff.happiness >= rank.happiness);
+    }
+
+    changeBusiness(action, value) {
+      if (this.phase !== 'preshift') return 'Esta ação está disponível antes de abrir a confeitaria.';
+      const config = DoceTurno.BUSINESS;
+      const business = this.business;
+      let price = 0;
+      if (action === 'table') {
+        if (business.tables >= business.premises.capacity) return 'O imóvel já atingiu o limite de mesas.';
+        price = config.tablePrice;
+      } else if (action === 'premises') {
+        if (!['leased', 'owned'].includes(value) || business.premisesId === 'owned' ||
+            business.premisesId === value || !this.staff.some((s) => s.careerRank === 2)) {
+          return 'A expansão precisa de um gerente e de um imóvel disponível.';
+        }
+        price = config.premises[value].setUp;
+      } else if (action === 'equipment') {
+        if (!Object.hasOwn(config.equipment, value) || business.equipment.has(value) ||
+            business.premisesId === 'compact') return 'Equipamento extra disponível no imóvel ampliado.';
+        price = config.equipment[value].price;
+      } else if (action === 'cosmetic') {
+        if (!Object.hasOwn(config.cosmetics, value)) return 'Cosmético indisponível.';
+        price = business.cosmetics.has(value) ? 0 : config.cosmetics[value].price;
+      } else if (action === 'loan' || action === 'repay') {
+        const amount = Number(value);
+        if (!Number.isFinite(amount) || amount <= 0 || DoceTurno.roundMoney(amount) !== amount) return 'Informe um valor válido.';
+        const limit = action === 'loan' ? business.availableCredit : Math.min(this.money, business.loan);
+        if (amount > limit) return 'O valor excede o limite disponível.';
+        const delta = action === 'loan' ? amount : -amount;
+        business.loan = DoceTurno.roundMoney(business.loan + delta);
+        this.money = DoceTurno.roundMoney(this.money + delta);
+        this.saveGame();
+        return '';
+      } else {
+        return 'Ação indisponível.';
+      }
+      if (this.money < price && price > 0) return 'Caixa insuficiente para esta compra.';
+      this.money = DoceTurno.roundMoney(this.money - price);
+      if (action === 'table') business.tables += 1;
+      if (action === 'premises') business.premisesId = value;
+      if (action === 'equipment') business.equipment.add(value);
+      if (action === 'cosmetic') {
+        business.cosmetics.add(value);
+        business[config.cosmetics[value].slot] = value;
+      }
+      this.applyBusiness();
+      this.saveGame();
+      return '';
+    }
+
+    callOwner() {
+      const staff = this.owner;
+      if (this.phase !== 'shift' || staff.schedulePhase !== 'reserve') return false;
+      staff.ownerCallShift = { startHour: this.getCurrentGameHour(), endHour: 20 };
+      staff.schedulePhase = 'working';
+      staff.isOffSite = false;
+      staff.x = this.map.entrance.x;
+      staff.y = 925;
+      if (this.closing) this.closingStaffIds.add(staff.id);
+      this.ui.updateTopHud();
+      this.ui.renderStaffBar();
+      return true;
     }
 
     /* ==================== NEW GAME / SAVE / LOAD ==================== */
@@ -77,8 +212,10 @@
       this.dayInfo = this.calendar.getDayInfo();
       this.money = DoceTurno.CONSTANTS.STARTING_MONEY;
       this.reputation = DoceTurno.CONSTANTS.STARTING_REPUTATION;
-      this.activeTables = 4;
-      this.map.setActiveTableCount(this.activeTables);
+      this.business = new DoceTurno.Business();
+      this.activeTables = 1;
+      this.shiftElapsed = 0;
+      this.closing = false;
 
       // Estoque inicial equilibrado (10 ingredientes)
       this.depotStock = {
@@ -98,7 +235,7 @@
           shiftId: 'morning',
           lunchHour: 11,
           dayOffWeekday: 2, // Quarta-feira
-          salary: 36,
+          salary: 30,
           baseSpeed: 6,
           basePrecision: 6,
           baseStamina: 6,
@@ -113,7 +250,7 @@
           shiftId: 'evening',
           lunchHour: 15,
           dayOffWeekday: 3, // Quinta-feira
-          salary: 36,
+          salary: 30,
           baseSpeed: 5,
           basePrecision: 6,
           baseStamina: 6,
@@ -123,8 +260,10 @@
           skinColor: '#e5b896'
         })
       ];
+      this.ensureOwner();
+      this.applyBusiness();
 
-      this.possessedStaffId = this.staff[0].id;
+      this.possessedStaffId = null;
       this.todayMetrics = this.createEmptyMetrics();
       this.generateDailyCandidates();
       this.map.resetForNewShift();
@@ -137,21 +276,24 @@
       this.ui.toast('Bem-vindo ao Doce Turno! Prepare o estoque e abra a confeitaria.', 'info');
     }
 
-    saveGame() {
+    saveGame(totalDay = this.calendar.totalDay) {
       try {
         const payload = {
-          version: 2,
-          totalDay: this.calendar.totalDay,
+          version: 4,
+          totalDay,
           money: this.money,
           reputation: this.reputation,
           activeTables: this.activeTables,
+          business: this.business.serialize(),
+          preShiftStockSpent: this.phase === 'preshift' ? this.todayMetrics.stockSpent : 0,
           depotStock: this.depotStock,
           kitchenBench: this.kitchenBench,
           staff: this.staff.map((s) => s.serialize())
         };
         localStorage.setItem(DoceTurno.CONSTANTS.SAVE_KEY, JSON.stringify(payload));
+        return true;
       } catch (e) {
-        // Ignora erro de quota/storage privado
+        return false;
       }
     }
 
@@ -175,8 +317,8 @@
       this.dayInfo = this.calendar.getDayInfo();
       this.money = typeof data.money === 'number' ? data.money : DoceTurno.CONSTANTS.STARTING_MONEY;
       this.reputation = typeof data.reputation === 'number' ? data.reputation : DoceTurno.CONSTANTS.STARTING_REPUTATION;
-      this.activeTables = typeof data.activeTables === 'number' ? DoceTurno.clamp(data.activeTables, 1, 6) : 4;
-      this.map.setActiveTableCount(this.activeTables);
+      this.activeTables = Number.isFinite(data.activeTables) ? data.activeTables : 1;
+      this.business = new DoceTurno.Business(data.business || {}, this.activeTables);
       this.depotStock = Object.assign(
         { coffee: 6, flour: 6, sugar: 6, egg: 6, butter: 6, cream: 5, chocolate: 6, strawberry: 5, vanilla: 5, pistachio: 5 },
         data.depotStock || {}
@@ -188,8 +330,10 @@
       const isLegacyEconomy = !data.version || data.version < 2;
       const seenIds = new Set();
       const defaultShiftCycle = ['morning', 'evening', 'mid'];
+      let refundedPoints = 0;
       this.staff = (data.staff || []).map((s, i) => {
         const clone = { ...s };
+        refundedPoints += DoceTurno.SkillTreeSystem.refundLegacySkills(clone);
         if (!clone.id || seenIds.has(clone.id)) {
           clone.id = 'staff_fixed_' + Date.now().toString(36) + '_' + (i + 1);
         }
@@ -205,13 +349,14 @@
         seenIds.add(clone.id);
         return new DoceTurno.StaffEntity(clone);
       });
-      if (!this.staff.length) {
-        this.startNewGame();
-        return;
-      }
+      this.ensureOwner();
+      this.applyBusiness();
 
-      this.possessedStaffId = this.staff[0].id;
+      this.possessedStaffId = null;
       this.todayMetrics = this.createEmptyMetrics();
+      this.todayMetrics.stockSpent = Number.isFinite(data.preShiftStockSpent) ? data.preShiftStockSpent : 0;
+      this.shiftElapsed = 0;
+      this.closing = false;
       this.generateDailyCandidates();
       this.map.resetForNewShift();
       this.staff.forEach((s, i) => s.resetForNewShift(i, this.dayInfo));
@@ -220,6 +365,10 @@
       this.paused = true;
       this.ui.hideTitleScreen();
       this.ui.openPreShiftModal();
+      if (refundedPoints > 0) {
+        this.saveGame();
+        this.ui.toast(`Árvore atualizada. ${refundedPoints} ponto(s) devolvido(s) à equipe.`, 'info');
+      }
       this.ui.toast(`Jogo carregado! Dia ${this.dayInfo.totalDay} pronto para começar.`, 'success');
     }
 
@@ -302,7 +451,7 @@
     }
 
     hireCandidate(candId) {
-      if (this.staff.length >= DoceTurno.CONSTANTS.MAX_STAFF) return;
+      if (this.phase !== 'preshift' || this.staff.length >= DoceTurno.CONSTANTS.MAX_STAFF) return;
       const idx = this.candidates.findIndex((c) => c.id === candId);
       if (idx === -1) return;
       const c = this.candidates[idx];
@@ -316,7 +465,8 @@
       // Escolhe o turno menos coberto para o novo contratado
       const shiftOrder = ['morning', 'evening', 'mid'];
       const counts = { morning: 0, mid: 0, evening: 0 };
-      this.staff.forEach((s) => { counts[s.shiftId] = (counts[s.shiftId] || 0) + 1; });
+      this.staff.filter((s) => !s.isOwner || s.ownerScheduled)
+        .forEach((s) => { counts[s.shiftId] = (counts[s.shiftId] || 0) + 1; });
       shiftOrder.sort((a, b) => counts[a] - counts[b]);
       const chosenShift = shiftOrder[0];
 
@@ -335,7 +485,7 @@
         skinColor: c.skinColor
       });
       newStaff.resetForNewShift(this.staff.length);
-      this.staff.push(newStaff);
+      this.staff.splice(this.staff.indexOf(this.owner), 0, newStaff);
 
       this.sound.playSuccess();
       this.ui.toast(`🎉 ${c.name} entrou para a equipe!`, 'success');
@@ -347,12 +497,12 @@
     }
 
     fireStaff(staffId) {
-      if (this.staff.length <= 1) return;
+      if (this.phase !== 'preshift') return;
       const idx = this.staff.findIndex((s) => s.id === staffId);
-      if (idx === -1) return;
+      if (idx === -1 || this.staff[idx].isOwner) return;
       const removed = this.staff.splice(idx, 1)[0];
       if (this.possessedStaffId === removed.id) {
-        this.possessedStaffId = this.staff[0] ? this.staff[0].id : null;
+        this.releasePossession();
       }
       this.sound.playClick();
       this.ui.toast(`${removed.name} foi desligado(a) da equipe.`, 'info');
@@ -364,10 +514,15 @@
 
     /* ==================== SHIFT LIFECYCLE ==================== */
     startShift() {
+      if (this.phase !== 'preshift') return;
+
       this.phase = 'shift';
       this.paused = false;
+      this.closing = false;
+      this.doorsClosedAt = null;
+      this.operationFocus = null;
       this.shiftElapsed = 0;
-      this.spawnTimer = 1.6;
+      this.spawnTimer = this.dayInfo.isTrainingDay ? 4 : 1.6;
       this.customers = [];
       this.entryQueue = [];
       this.cashierQueue = [];
@@ -378,54 +533,54 @@
 
       this.map.resetForNewShift();
       this.staff.forEach((s, i) => s.resetForNewShift(i, this.dayInfo));
+      const { open } = this.getOperatingHours();
+      this.shiftElapsed = (open - DoceTurno.CONSTANTS.SHIFT_START_HOUR) / this.gameHoursPerSecond();
 
-      // Garante que o controle inicial comece em alguém que está no turno das 07:00
-      const firstActive = this.staff.find((s) => s.isAvailableForControl());
-      this.possessedStaffId = firstActive ? firstActive.id : null;
+      this.possessedStaffId = null;
 
       this.ui.closePreShiftModal();
       this.sound.playBell();
-      this.ui.toast(`🔔 Confeitaria aberta! Expediente 07:00–20:00.`, 'success');
+      this.ui.toast(this.staff.some((s) => !s.isOffToday(this.dayInfo))
+        ? `Confeitaria aberta às ${this.getFormattedClock()}.` : 'Sem equipe escalada para abrir hoje.', 'info');
       this.ui.updateTopHud();
       this.ui.renderStaffBar();
     }
 
     getDailyOverhead() {
-      const extraStaff = Math.max(0, this.staff.length - 2);
-      return DoceTurno.CONSTANTS.DAILY_FIXED_OVERHEAD + extraStaff * DoceTurno.CONSTANTS.OVERHEAD_PER_EXTRA_STAFF;
+      const extraStaff = Math.max(0, this.staff.filter((s) => !s.isOwner).length - 2);
+      return DoceTurno.CONSTANTS.DAILY_FIXED_OVERHEAD + extraStaff * DoceTurno.CONSTANTS.OVERHEAD_PER_EXTRA_STAFF +
+        this.business.premises.rent;
     }
 
     endShift() {
+      if (this.phase !== 'shift') return;
+
       this.phase = 'postshift';
+      this.releasePossession();
       this.paused = true;
       this.sound.playBell();
 
-      // Clientes que já receberam seu doce ou estavam na fila do caixa quitam a conta no fechamento
-      this.customers.forEach((c) => {
-        if (c.state === 'eating' || c.state === 'walking_to_cashier' || c.state === 'waiting_pay') {
-          const price = this.getRecipePrice(c.desiredRecipeId);
-          const tip = Math.round(price * 0.08);
-          this.money += price + tip;
-          this.todayMetrics.salesRevenue += price;
-          this.todayMetrics.tipsRevenue += tip;
-          this.todayMetrics.servedCount += 1;
-        }
-      });
-
       let salariesPaid = 0;
       let performanceBonusesPaid = 0;
+      let overtimePaid = 0;
+      const hasManager = this.staff.some((s) => s.careerRank === 2 && !s.isOffToday(this.dayInfo));
+      const resigned = new Set();
 
       // Avaliação de progressão / regressão dinâmica, folgas, férias e pagamento
       const staffReport = this.staff.map((s) => {
         const offReason = s.isOffToday(this.dayInfo);
         const basePay = s.getEffectiveSalary();
         const perfBonus = offReason ? 0 : s.getPerformanceBonus();
-        const totalPay = basePay + perfBonus;
+        const overtime = DoceTurno.roundMoney(basePay / 8 * s.overtimeHours * DoceTurno.BUSINESS.overtimeMultiplier);
+        const totalPay = DoceTurno.roundMoney(basePay + perfBonus + overtime);
         salariesPaid += basePay;
         performanceBonusesPaid += perfBonus;
+        overtimePaid += overtime;
 
         let note = '';
-        if (offReason === 'vacation') {
+        if (offReason === 'reserve') {
+          note = 'Dono fora da escala';
+        } else if (offReason === 'vacation') {
           s.idleDays = 0;
           s.vacationDaysLeft = Math.max(0, s.vacationDaysLeft - 1);
           if (s.vacationDaysLeft === 0) {
@@ -438,7 +593,7 @@
         } else if (offReason === 'day_off') {
           s.idleDays = 0;
           note = '🏖️ Folga semanal remunerada';
-        } else {
+        } else if (!s.isOwner) {
           s.daysWorkedSinceVacation += 1;
           if (s.tasksCompletedToday === 0) {
             s.idleDays += 1;
@@ -462,6 +617,18 @@
             }
           }
         }
+        if (!s.isOwner) {
+          if (!offReason) s.careerDays += 1;
+          const morale = offReason ? 7 : 4 + (hasManager ? 2 : 0) + Math.min(5, s.tipsToday / 2) -
+            Math.min(13, s.overtimeHours * 4) - Math.min(9, s.exhaustedTimeToday / 4) -
+            Math.min(7, this.todayMetrics.complaintsCount * 1.1);
+          s.happiness = DoceTurno.clamp(Math.round(s.happiness + morale), 0, 100);
+          s.unhappyDays = s.happiness < 30 ? s.unhappyDays + 1 : 0;
+          if (s.unhappyDays >= 2) {
+            resigned.add(s.id);
+            note = 'Pediu demissão após dois dias com felicidade abaixo de 30%';
+          }
+        }
         return {
           name: s.name,
           level: s.level,
@@ -469,29 +636,45 @@
           xpDelta: s.xpDeltaToday,
           basePay,
           perfBonus,
+          overtime,
+          overtimeHours: s.overtimeHours,
+          tips: s.tipsToday,
+          happiness: s.isOwner ? null : s.happiness,
           totalPay,
           note
         };
       });
 
       const overheadPaid = this.getDailyOverhead();
-      this.money -= (salariesPaid + performanceBonusesPaid + overheadPaid);
+      const interestPaid = DoceTurno.roundMoney(this.business.loan * DoceTurno.BUSINESS.interestRate);
+      this.money = DoceTurno.roundMoney(this.money - salariesPaid - performanceBonusesPaid - overtimePaid - overheadPaid - interestPaid);
+      this.staff = this.staff.filter((s) => !resigned.has(s.id));
 
-      const netProfit =
-        this.todayMetrics.salesRevenue +
-        this.todayMetrics.tipsRevenue -
+      const netProfit = DoceTurno.roundMoney(
+        this.todayMetrics.salesRevenue -
         this.todayMetrics.stockSpent -
         salariesPaid -
         performanceBonusesPaid -
-        overheadPaid;
+        overtimePaid -
+        overheadPaid -
+        interestPaid);
 
       const summary = {
         dayInfo: this.dayInfo,
+        closedAt: this.getFormattedClock(),
+        doorsClosedAt: this.doorsClosedAt,
+        closingCustomers: this.todayMetrics.closingCustomers,
+        closingReleased: this.todayMetrics.closingReleased,
+        closingPolicy: this.business.closingPolicy,
+        closingSales: this.todayMetrics.closingSales,
+        closingComplaints: this.todayMetrics.closingComplaints,
         salesRevenue: this.todayMetrics.salesRevenue,
         tipsRevenue: this.todayMetrics.tipsRevenue,
         stockSpent: this.todayMetrics.stockSpent,
         salariesPaid,
         performanceBonusesPaid,
+        overtimePaid,
+        interestPaid,
         overheadPaid,
         netProfit,
         servedCount: this.todayMetrics.servedCount,
@@ -500,31 +683,32 @@
         staffReport
       };
 
-      // Verifica falência (reputação zerada ou dívida severa)
-      if (this.reputation <= 0 || this.money < -300) {
+      if (this.money < -this.business.worth) {
         this.phase = 'gameover';
-        const reason = this.reputation <= 0
-          ? 'A reputação da confeitaria chegou a 0 ★ devido às reclamações.'
-          : 'A confeitaria acumulou dívidas acima do limite de crédito (-R$ 300,00).';
+        const reason = `O caixa ficou em ${DoceTurno.formatMoney(this.money)}, abaixo do limite dado pelo patrimônio de ${DoceTurno.formatMoney(this.business.worth)}.`;
         localStorage.removeItem(DoceTurno.CONSTANTS.SAVE_KEY);
         this.ui.openGameOverModal(reason);
         return;
       }
 
-      // Avança o dia no save para que "Continuar" abra já na manhã seguinte
-      this.saveGame();
+      // O relatório continua no dia encerrado; a retomada começa na manhã seguinte.
+      summary.saved = this.saveGame(this.calendar.totalDay + 1);
       this.ui.openPostShiftModal(summary);
     }
 
     advanceToNextMorning() {
+      if (this.phase !== 'postshift') return;
+
       this.calendar.advanceDay();
       this.dayInfo = this.calendar.getDayInfo();
+      this.shiftElapsed = 0;
+      this.closing = false;
       this.todayMetrics = this.createEmptyMetrics();
       this.generateDailyCandidates();
-      this.saveGame();
-
       this.phase = 'preshift';
       this.paused = true;
+      this.staff.forEach((s, i) => s.resetForNewShift(i, this.dayInfo));
+      this.saveGame();
       this.ui.closePostShiftModal();
       this.ui.openPreShiftModal();
     }
@@ -536,9 +720,11 @@
     }
 
     setActiveTables(newCount) {
-      const clamped = this.map.setActiveTableCount(newCount);
+      if (this.phase !== 'preshift') return;
+      const clamped = this.map.setActiveTableCount(newCount, this.business.tables);
       if (clamped === this.activeTables) return;
       this.activeTables = clamped;
+      this.saveGame();
       this.sound.playClick();
       this.ui.toast(`🪑 Salão ajustado para ${this.activeTables} mesa(s) ativa(s).`, 'info');
       this.ui.updateTopHud();
@@ -556,10 +742,77 @@
       return Math.max(Math.ceil(ingCost * 1.8), rawPrice);
     }
 
+    gameHoursPerSecond() {
+      const c = DoceTurno.CONSTANTS;
+      return (c.SHIFT_END_HOUR - c.SHIFT_START_HOUR) / c.SHIFT_DURATION_REAL_SEC;
+    }
+
     getCurrentGameHour() {
-      const span = DoceTurno.CONSTANTS.SHIFT_END_HOUR - DoceTurno.CONSTANTS.SHIFT_START_HOUR;
-      const ratio = DoceTurno.clamp(this.shiftElapsed / DoceTurno.CONSTANTS.SHIFT_DURATION_REAL_SEC, 0, 1);
-      return DoceTurno.CONSTANTS.SHIFT_START_HOUR + ratio * span;
+      return DoceTurno.CONSTANTS.SHIFT_START_HOUR + this.shiftElapsed * this.gameHoursPerSecond();
+    }
+
+    getOperatingHours() {
+      const c = DoceTurno.CONSTANTS;
+      const shifts = this.staff.filter((s) => !s.isOffToday(this.dayInfo)).map((s) => s.getShiftConfig());
+      const open = shifts.length ? Math.min(...shifts.map((s) => s.startHour)) : c.SHIFT_START_HOUR;
+      const regularEnd = Math.max(c.SHIFT_START_HOUR, ...shifts.map((s) => s.endHour));
+      const close = Math.min(c.SHIFT_END_HOUR, regularEnd + (shifts.length && this.business.extraCoverage ? 2 : 0));
+      return { open, regularEnd, close };
+    }
+
+    canWorkOvertime(staff) {
+      if (this.closing) return this.closingStaffIds.has(staff.id);
+      if (!this.business.extraCoverage || staff.isOffToday(this.dayInfo)) return false;
+      const { regularEnd, close } = this.getOperatingHours();
+      return staff.getShiftConfig().endHour === regularEnd && this.getCurrentGameHour() < close;
+    }
+
+    getClosingTeam(regularEnd) {
+      return this.staff.filter((s) => !s.isOffToday(this.dayInfo) && s.getShiftConfig().endHour === regularEnd);
+    }
+
+    startClosing(regularEnd) {
+      this.closing = true;
+      this.doorsClosedAt = this.getFormattedClock();
+      this.todayMetrics.closingCustomers = this.getPendingCustomers().length;
+      this.closingStaffIds = new Set(this.getClosingTeam(regularEnd).map((s) => s.id));
+      this.closingLeadId = null;
+      this.ui.toast('Portas fechadas para novas chegadas. A equipe termina os atendimentos em andamento.', 'info');
+    }
+
+    adjustClosingCoverage(pendingCount) {
+      if (this.business.closingPolicy !== 'peak') return;
+      if (this.business.ownerOnPeak && pendingCount >= 3 && this.callOwner()) {
+        this.ui.toast('O dono veio apoiar o fechamento.', 'info');
+      }
+      if (!this.closingStaffIds.size || (pendingCount > 0 && this.closingStaffIds.size === 1)) return;
+      const team = this.staff.filter((s) => this.closingStaffIds.has(s.id));
+      if (!team.length) return;
+      if (!this.closingLeadId) {
+        const present = team.filter((s) => s.isAvailableForControl());
+        const candidates = present.length ? present : team;
+        this.closingLeadId = (candidates.find((s) => s.isOwner) ||
+          candidates.find((s) => s.role === 'allrounder') || candidates[0]).id;
+      }
+
+      // Um responsável cobre até dois clientes. Depois da entrada fechar, a demanda só diminui.
+      const required = Math.ceil(pendingCount / 2);
+      if (team.length <= required) return;
+      const releasable = team.filter((s) => (!pendingCount || s.id !== this.closingLeadId) && s.id !== this.possessedStaffId &&
+        !s.isOwner && !s.marketRun && !s.carrying.length &&
+        !['attend_station', 'finish_station'].includes(s.aiTask?.type));
+      for (const staff of releasable.slice(0, team.length - required)) {
+        this.closingStaffIds.delete(staff.id);
+        this.todayMetrics.closingReleased += 1;
+      }
+    }
+
+    getPendingCustomers() {
+      return this.customers.filter((c) => IN_SERVICE.has(c.state));
+    }
+
+    canFinishClosing() {
+      return this.getPendingCustomers().length === 0 && !this.staff.some((s) => s.marketRun);
     }
 
     grantStaffVacation(staffId) {
@@ -581,13 +834,15 @@
       const start = DoceTurno.CONSTANTS.SHIFT_START_HOUR;
       const end = DoceTurno.CONSTANTS.SHIFT_END_HOUR;
       const hours = [];
+      const operating = this.getOperatingHours();
       for (let h = start; h < end; h++) {
         let working = 0;
         let lunch = 0;
         this.staff.forEach((s) => {
           if (s.isOffToday(this.dayInfo)) return;
           const cfg = s.getShiftConfig();
-          if (h >= cfg.startHour && h < cfg.endHour) {
+          const endHour = cfg.endHour === operating.regularEnd ? operating.close : cfg.endHour;
+          if (h >= cfg.startHour && h < endHour) {
             if (h === s.lunchHour) lunch += 1;
             else working += 1;
           }
@@ -598,12 +853,10 @@
     }
 
     getFormattedClock() {
-      const totalMinutes = (DoceTurno.CONSTANTS.SHIFT_END_HOUR - DoceTurno.CONSTANTS.SHIFT_START_HOUR) * 60;
-      const ratio = DoceTurno.clamp(this.shiftElapsed / DoceTurno.CONSTANTS.SHIFT_DURATION_REAL_SEC, 0, 1);
-      const mins = Math.floor(ratio * totalMinutes);
-      const h = DoceTurno.CONSTANTS.SHIFT_START_HOUR + Math.floor(mins / 60);
+      const mins = Math.floor(this.getCurrentGameHour() * 60 + 0.00001);
+      const h = Math.floor(mins / 60) % 24;
       const m = mins % 60;
-      return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
+      return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0') + (mins >= 1440 ? ' (+1d)' : '');
     }
 
     getPossessedStaff() {
@@ -611,13 +864,33 @@
       return this.staff.find((s) => s.id === this.possessedStaffId) || null;
     }
 
+    getFirstPersonStaff() {
+      return this.phase === 'shift' && this.firstPerson?.ready ? this.getPossessedStaff() : null;
+    }
+
+    clearMovement() {
+      Object.assign(this.input, { up: false, down: false, left: false, right: false });
+    }
+
+    syncFirstPerson(staff = this.getFirstPersonStaff()) {
+      if (!this.firstPerson) return;
+      if (staff) {
+        this.firstPerson.enter(staff);
+      } else {
+        this.firstPerson.leave();
+      }
+      this.ui.showFirstPerson(Boolean(staff));
+    }
+
     togglePossessStaff(staffId) {
+      if (this.phase !== 'shift') return;
       if (this.possessedStaffId === staffId) {
-        this.possessedStaffId = null;
-        this.sound.playClick();
+        this.releasePossession();
+        return;
       } else {
         const st = this.staff.find((s) => s.id === staffId);
         if (!st) return;
+        if (st.schedulePhase === 'reserve') this.callOwner();
         if (st.marketRun) {
           this.ui.toast(`🛒 ${st.name} está no mercado no momento!`, 'info');
           return;
@@ -644,6 +917,9 @@
         }
         this.possessedStaffId = st.id;
         st.aiTask = null;
+        this.clearMovement();
+        this.syncFirstPerson();
+        if (this.getFirstPersonStaff()) this.firstPerson.captureMouse();
         this.sound.playClick();
       }
       this.ui.updateTopHud();
@@ -659,7 +935,7 @@
     sendStaffToMarket(staffId, items) {
       if (this.phase !== 'shift') return false;
       const st = this.staff.find((s) => s.id === staffId);
-      if (!st || st.marketRun) {
+      if (!st || !st.isAvailableForControl()) {
         this.ui.toast('Este funcionário não está disponível para ir ao mercado.', 'danger');
         return false;
       }
@@ -690,6 +966,14 @@
     releasePossession() {
       if (this.possessedStaffId) {
         this.possessedStaffId = null;
+        this.clearMovement();
+        if (this.firstPerson?.staffId) {
+          this.camera.mode = 'overview';
+          this.camera.x = this.map.width / 2;
+          this.camera.y = this.map.height / 2;
+          this.camera.zoom = Math.min(this.canvas.width / this.map.width, this.canvas.height / this.map.height);
+        }
+        this.syncFirstPerson(null);
         this.sound.playClick();
         this.ui.updateTopHud();
         this.ui.renderStaffBar();
@@ -734,9 +1018,9 @@
       }
     }
 
-    getLowestBenchIngredient(allowHigh) {
+    getLowestBenchIngredient(allowHigh, thresholdBonus = 0) {
       let bestKey = null;
-      let lowestRatio = allowHigh ? 0.99 : 0.55;
+      let lowestRatio = allowHigh ? 0.99 : 0.55 + thresholdBonus;
       for (const key of Object.keys(DoceTurno.CONSTANTS.INGREDIENTS)) {
         if ((this.depotStock[key] || 0) <= 0) continue;
         const maxB = DoceTurno.CONSTANTS.INGREDIENTS[key].benchMax;
@@ -747,6 +1031,176 @@
         }
       }
       return bestKey;
+    }
+
+    getRemainingCustomerSteps(customer) {
+      const steps = DoceTurno.CONSTANTS.RECIPES[customer.desiredRecipeId].steps;
+      if (['queued', 'walking_to_seat', 'waiting_order'].includes(customer.state)) return steps;
+      if (customer.state !== 'waiting_food') return [];
+      const order = this.orderQueue.find((entry) => entry.id === customer.orderId);
+      if (!order) return [];
+      if (!order.inProgress) return steps;
+      const job = this.map.stations.find((s) => s.activeJob?.orderId === order.id)?.activeJob;
+      if (job) return steps.slice(job.stepIdx + 1);
+      const partial = this.staff.flatMap((s) => s.carrying).concat(this.map.getStation('pass_counter').items)
+        .find((item) => item.kind === 'partial' && item.orderId === order.id);
+      return partial ? steps.slice(partial.stepIdx) : steps;
+    }
+
+    getUrgentRestockIngredient(excludeStaffId) {
+      const incoming = new Set();
+      for (const staff of this.staff) {
+        for (const item of staff.carrying) {
+          if (item.kind === 'crate') incoming.add(item.ingredient);
+        }
+        for (const item of staff.marketRun?.items || []) incoming.add(item.ingredient);
+      }
+      for (const customer of this.getPendingCustomers()) {
+        const step = this.getRemainingCustomerSteps(customer)[0];
+        if (step && this.kitchenBench[step.ingredient] <= 0 && this.depotStock[step.ingredient] > 0 &&
+            !incoming.has(step.ingredient) && !this.isTaskClaimed('restock', step.ingredient, excludeStaffId)) {
+          return step.ingredient;
+        }
+      }
+      return null;
+    }
+
+    getAvailableRecipes(weights, remainingSeconds) {
+      const recipes = DoceTurno.CONSTANTS.RECIPES;
+      const supply = { ...this.depotStock };
+      for (const [ingredient, quantity] of Object.entries(this.kitchenBench)) supply[ingredient] += quantity;
+      for (const staff of this.staff) {
+        for (const item of staff.carrying) {
+          if (item.kind === 'crate') supply[item.ingredient] += item.amount;
+        }
+      }
+      let pendingSeconds = 0;
+      for (const customer of this.getPendingCustomers()) {
+        const steps = this.getRemainingCustomerSteps(customer);
+        for (const step of steps) supply[step.ingredient] -= 1;
+        pendingSeconds += steps.length
+          ? 13 + steps.reduce((total, step) => total + step.duration * 1.35, 0)
+          : 4;
+      }
+      const lastRound = remainingSeconds <= DoceTurno.CONSTANTS.LAST_ROUND_SECONDS;
+      const capacity = Math.max(1, this.staff.filter((s) => s.isAvailableForControl()).length);
+      return weights.filter(({ id }) => {
+        const ingredients = { ...supply };
+        const { steps } = recipes[id];
+        const serviceSeconds = 24 + steps.reduce((total, step) => total + step.duration * 1.35, 0);
+        return steps.every((step) => --ingredients[step.ingredient] >= 0) &&
+          (!lastRound || (pendingSeconds / capacity + serviceSeconds <= remainingSeconds + 16));
+      });
+    }
+
+    getOperationAlerts() {
+      if (this.phase !== 'shift') return [];
+      const alerts = [];
+      if (this.cashierQueue.length >= (this.closing ? 1 : 2)) {
+        alerts.push({ id: 'cashier', stationId: 'cashier_1', text: `Caixa · ${this.cashierQueue.length} na fila` });
+      }
+
+      const { RECIPES, INGREDIENTS } = DoceTurno.CONSTANTS;
+      for (const customer of this.customers) {
+        if (customer.state !== 'waiting_food') continue;
+        const order = this.orderQueue.find((entry) => entry.id === customer.orderId);
+        const step = this.getRemainingCustomerSteps(customer)[0];
+        if (!order || !step) continue;
+        const recipe = RECIPES[order.recipeId];
+        const seat = this.map.getStation(customer?.seatId);
+        const location = seat ? ` · ${seat.label}` : '';
+        if (this.kitchenBench[step.ingredient] <= 0) {
+          const canRestock = this.depotStock[step.ingredient] > 0;
+          alerts.push({
+            id: order.id, ingredientId: step.ingredient,
+            stationId: canRestock ? 'depot' : 'kitchen_bench',
+            text: `${recipe.short}${location} · ${canRestock ? 'Repor' : 'Comprar'} ${INGREDIENTS[step.ingredient].name}`
+          });
+          continue;
+        }
+        if (order.inProgress || (!this.closing && this.shiftElapsed - order.createdAt < 7)) continue;
+        const station = this.map.getStationsByType(step.stationType).find((s) => !s.activeJob)
+          || this.map.getStationsByType(step.stationType)[0];
+        const reason = station.activeJob ? 'Estação ocupada' : 'Aguardando preparo';
+        alerts.push({
+          id: order.id, orderId: order.id, stationId: station.id,
+          text: `${recipe.short}${location} · ${reason}`
+        });
+      }
+
+      for (const customer of this.customers) {
+        if (customer.state !== 'waiting_order' ||
+            (!this.closing && customer.patience / customer.maxPatience > 0.82)) continue;
+        const station = this.map.getStation(customer.seatId);
+        if (station) {
+          alerts.push({ id: customer.id, stationId: station.id, text: `${station.label} · Pedido ainda não anotado` });
+        }
+      }
+      return alerts.slice(0, 4);
+    }
+
+    focusOperation(alertId) {
+      const alert = this.getOperationAlerts().find((item) => item.id === alertId);
+      if (!alert) return;
+      this.operationFocus = { ...alert, until: this.shiftElapsed + 20 };
+      this.camera.mode = 'overview';
+      this.ui.updateTopHud();
+    }
+
+    getOperationFocus() {
+      return this.phase === 'shift' && this.operationFocus?.until > this.shiftElapsed ? this.operationFocus : null;
+    }
+
+    getGuidanceStation(staff) {
+      const item = staff.carrying[0];
+      if (item?.kind === 'crate') return this.map.getStation('kitchen_bench');
+      if (item?.kind === 'partial') {
+        const step = DoceTurno.CONSTANTS.RECIPES[item.recipeId].steps[item.stepIdx];
+        const stations = this.map.getStationsByType(step.stationType);
+        return stations.find((station) => !station.activeJob) || stations[0];
+      }
+      if (item?.kind === 'dish') {
+        const customer = this.customers.find((person) =>
+          person.orderId === item.orderId && person.state === 'waiting_food');
+        if (customer) return this.map.getStation(customer.seatId);
+      }
+      return this.map.getStation(this.getOperationFocus()?.stationId);
+    }
+
+    getProductionState(station, staff) {
+      const job = station?.activeJob;
+      if (!job) return 'idle';
+      if (job.progress >= 1) return 'ready';
+      if (staff && !job.qteUsed) {
+        const { start, end } = staff.getTurboWindow(job);
+        if (job.progress >= start && job.progress <= end) return 'turbo';
+      }
+      return 'working';
+    }
+
+    getStationAudio(station) {
+      const player = this.getFirstPersonStaff();
+      if (!player) return { gain: 0.58, pan: 0 };
+      const dx = station.x - player.x;
+      const dy = station.y - player.y;
+      const distance = Math.hypot(dx, dy);
+      if (distance >= 510) return null;
+      const { right } = this.firstPerson.getBasis();
+      const wall = this.map.getNavigation().hasWallBetween(player, station);
+      return {
+        gain: ((510 - distance) / 510) ** 1.4 * (wall ? 0.28 : 1),
+        pan: distance > 0 ? DoceTurno.clamp((dx * right[0] + dy * right[2]) / distance, -1, 1) : 0
+      };
+    }
+
+    advanceProduction(station, amount) {
+      const job = station.activeJob;
+      if (!job || job.progress >= 1) return;
+      job.progress = Math.min(1, job.progress + amount);
+      if (job.progress === 1) {
+        const spatial = this.getStationAudio(station);
+        if (spatial) this.sound.playStationReady(spatial);
+      }
     }
 
     isTaskClaimed(type, targetId, excludeStaffId) {
@@ -763,21 +1217,47 @@
       });
     }
 
+    isProductionStationClaimed(stationId, excludeStaffId) {
+      return this.staff.some((staff) => staff.id !== excludeStaffId &&
+        staff.id !== this.possessedStaffId && staff.isAvailableForControl() &&
+        staff.aiTask?.stationId === stationId && PRODUCTION_TASKS.has(staff.aiTask.type));
+    }
+
+    findClosestStation(staff, stations) {
+      if (stations.length <= 1) return stations[0] || null;
+      const navigation = this.map.getNavigation();
+      let bestDistance = Infinity;
+      let closest = null;
+      for (const station of stations) {
+        const length = navigation.routeLength(staff, station.interactPos);
+        if (length < bestDistance) {
+          bestDistance = length;
+          closest = station;
+        }
+      }
+      return closest;
+    }
+
     isCustomerTargetedByOther(customerId, excludeStaffId) {
       return this.staff.some(
         (s) => s.id !== excludeStaffId && s.aiTask && s.aiTask.type === 'deliver_dish' && s.aiTask.customerId === customerId
       );
     }
 
-    spawnCustomer() {
+    spawnCustomer(remainingSeconds = Infinity) {
+      if (this.closing) return;
       // Limite de clientes proporcional às mesas ativas (reduzir mesas protege contra superlotação!)
       const maxSimultaneous = this.activeTables + 5;
-      if (this.entryQueue.length >= Math.min(4, Math.max(2, this.activeTables))) return;
+      if (this.entryQueue.length >= Math.ceil(this.activeTables / 2)) return;
       if (this.customers.length >= maxSimultaneous) return;
 
       // Escolhe entre as 9 receitas conforme dia da semana / festivo / clima
       const wComplex = this.dayInfo.complexDemandWeight;
-      const weights = [
+      const weights = this.dayInfo.isTrainingDay ? [
+        { id: 'espresso', w: 1.4 },
+        { id: 'cappuccino', w: 1.0 },
+        { id: 'cupcake', w: 0.6 }
+      ] : [
         { id: 'espresso', w: 1.1 * this.dayInfo.weather.coffeeBoost },
         { id: 'cappuccino', w: 0.9 * this.dayInfo.weather.coffeeBoost },
         { id: 'cupcake', w: 0.9 * wComplex },
@@ -788,14 +1268,19 @@
         { id: 'cheesecake', w: 0.50 * wComplex },
         { id: 'macaron', w: 0.48 * wComplex }
       ];
-      const totalW = weights.reduce((acc, item) => acc + item.w, 0);
-      let r = Math.random() * totalW;
-      let recipeId = 'espresso';
-      for (const item of weights) {
-        r -= item.w;
-        if (r <= 0) {
-          recipeId = item.id;
-          break;
+      const available = this.getAvailableRecipes(weights, remainingSeconds);
+      if (!available.length) return;
+      let recipeId = available[0].id;
+      // O primeiro atendimento ensina o ciclo com uma receita de uma etapa.
+      if (!this.dayInfo.isTrainingDay || this.todayMetrics.servedCount > 0 || recipeId !== 'espresso') {
+        const totalW = available.reduce((acc, item) => acc + item.w, 0);
+        let r = Math.random() * totalW;
+        for (const item of available) {
+          r -= item.w;
+          if (r < 0) {
+            recipeId = item.id;
+            break;
+          }
         }
       }
 
@@ -825,16 +1310,23 @@
     }
 
     completeCustomerPayment(cust, cashierStaff) {
+      if (cust.state !== 'waiting_pay') return;
       const price = this.getRecipePrice(cust.desiredRecipeId);
       const cashierTip = cashierStaff ? cashierStaff.getModifiers().tipBonus : 0;
       // Gorjetas justas (6% a 15% base + bônus de habilidade)
       const tipRate = 0.06 + cust.servedPatienceRatio * 0.09 + ((cust.servedTipBonus || 0) + cashierTip) * 0.65;
       const tip = Math.round(price * tipRate);
 
-      this.money += price + tip;
+      const recipient = this.staff.find((s) => s.id === cust.servedByStaffId) || cashierStaff;
+      this.money = DoceTurno.roundMoney(this.money + price);
       this.todayMetrics.salesRevenue += price;
-      this.todayMetrics.tipsRevenue += tip;
+      if (recipient) {
+        recipient.tipsToday += tip;
+        recipient.tipsTotal += tip;
+        this.todayMetrics.tipsRevenue += tip;
+      }
       this.todayMetrics.servedCount += 1;
+      if (this.closing) this.todayMetrics.closingSales += 1;
 
       const repGain = cust.servedPatienceRatio > 0.65 ? 1.5 : 0.8;
       this.reputation = DoceTurno.clamp(this.reputation + repGain, 0, 100);
@@ -845,12 +1337,14 @@
 
       this.sound.playCash();
       this.spawnParticles(cust.x, cust.y - 20, '#f4c152', 7, 'coin');
-      this.spawnFloatingText(cust.x, cust.y - 36, `+${DoceTurno.formatMoney(price + tip)}`, '#5ec28c');
+      this.spawnFloatingText(cust.x, cust.y - 36, `+${DoceTurno.formatMoney(price)} no caixa`, '#5ec28c');
+      if (recipient && tip) this.spawnFloatingText(cust.x, cust.y - 62, `+${DoceTurno.formatMoney(tip)} · ${recipient.name}`, '#f4c152');
       if (cashierStaff) cashierStaff.recordSuccess(this, 11);
     }
 
     registerComplaint(cust) {
       this.todayMetrics.complaintsCount += 1;
+      if (this.closing) this.todayMetrics.closingComplaints += 1;
       this.reputation = DoceTurno.clamp(this.reputation - 4.5, 0, 100);
       this.sound.playComplaint();
       this.spawnFloatingText(cust.x, cust.y - 40, '😡 Reclamação! -4.5 ★', '#e45757');
@@ -858,6 +1352,10 @@
     }
 
     cycleCameraMode() {
+      if (this.getFirstPersonStaff()) {
+        this.releasePossession();
+        return;
+      }
       const modes = ['auto', 'follow', 'overview'];
       const idx = (modes.indexOf(this.camera.mode) + 1) % modes.length;
       this.camera.mode = modes[idx];
@@ -894,7 +1392,7 @@
         targetY = focus.y;
       }
 
-      const lerp = 1 - Math.exp(-5.5 * rawDt);
+      const lerp = this.viewSettings.reducedMotion ? 1 : 1 - Math.exp(-5.5 * rawDt);
       this.camera.zoom += (targetZoom - this.camera.zoom) * lerp;
       this.camera.x += (targetX - this.camera.x) * lerp;
       this.camera.y += (targetY - this.camera.y) * lerp;
@@ -933,34 +1431,61 @@
         this.updateShift(dt);
       }
 
-      this.updateCamera(rawDt);
-      this.renderer.render(this, rawDt);
+      const staff = this.getFirstPersonStaff();
+      if (!staff && this.firstPerson?.staffId) {
+        this.clearMovement();
+        this.camera.mode = 'overview';
+        this.syncFirstPerson(null);
+      }
+      if (staff) {
+        if (this.firstPerson.staffId !== staff.id) this.syncFirstPerson(staff);
+        const target = this.firstPerson.render(this, staff);
+        this.ui.updateFirstPersonAction(staff, target);
+      } else {
+        this.updateCamera(rawDt);
+        this.renderer.render(this, rawDt);
+      }
       requestAnimationFrame((t) => this.tick(t));
     }
 
     updateShift(dt) {
       this.shiftElapsed += dt;
 
-      // Spawn dinâmico de clientes ajustado pelo fluxo do dia, reputação e mesas abertas
-      const remaining = DoceTurno.CONSTANTS.SHIFT_DURATION_REAL_SEC - this.shiftElapsed;
-      if (remaining > 18) {
+      const hours = this.getOperatingHours();
+      if (!this.closing && this.getCurrentGameHour() >= hours.close) this.startClosing(hours.regularEnd);
+      if (this.closing && this.canFinishClosing()) {
+        this.endShift();
+        return;
+      }
+      if (this.closing) this.adjustClosingCoverage(this.getPendingCustomers().length);
+
+      if (!this.closing && this.staff.some((s) => s.isAvailableForControl())) {
         this.spawnTimer -= dt;
         if (this.spawnTimer <= 0) {
-          this.spawnCustomer();
+          const remainingSeconds = (hours.close - this.getCurrentGameHour()) / this.gameHoursPerSecond();
+          const lastRound = remainingSeconds <= DoceTurno.CONSTANTS.LAST_ROUND_SECONDS;
+          if (!lastRound || (this.entryQueue.length === 0 && this.map.getFreeSeat())) this.spawnCustomer(remainingSeconds);
           const repFactor = 0.78 + (this.reputation / 100) * 0.52;
           const tableFactor = 0.68 + this.activeTables * 0.11; // 1 mesa = 0.79x, 4 mesas = 1.12x, 6 mesas = 1.34x
           const baseInterval = 8.8 / (this.dayInfo.flowMultiplier * repFactor * tableFactor);
-          this.spawnTimer = DoceTurno.clamp(baseInterval * (0.8 + Math.random() * 0.4), 2.8, 12.0);
+          const maxInterval = this.dayInfo.isTrainingDay ? 36 : 12;
+          this.spawnTimer = DoceTurno.clamp(baseInterval * (0.8 + Math.random() * 0.4), 2.8, maxInterval);
         }
       }
 
       // Estações de produção avançam passivamente + emitem vapor quando ativas
       for (const s of this.map.stations) {
-        if (s.activeJob && s.activeJob.progress < 1) {
-          if (!s.activeJob.attended) {
-            s.activeJob.progress = Math.min(1, s.activeJob.progress + (dt * 0.24) / s.activeJob.duration);
+        const job = s.activeJob;
+        if (job && job.progress < 1) {
+          if (!job.attended) {
+            this.advanceProduction(s, (dt * 0.24) / job.duration);
           }
-          s.activeJob.attended = false;
+          job.attended = false;
+          if (job.progress < 1 && s.type !== 'assembly' && this.shiftElapsed >= (job.nextAmbienceAt ?? 0)) {
+            job.nextAmbienceAt = this.shiftElapsed + 0.9;
+            const spatial = this.getStationAudio(s);
+            if (spatial) this.sound.playStationAmbience(s.type, spatial);
+          }
           if ((s.type === 'espresso' || s.type === 'oven') && Math.random() < dt * 4.5) {
             this.spawnParticles(s.x, s.y - 16, 'rgba(255,250,242,0.75)', 1, 'steam');
           }
@@ -1001,8 +1526,7 @@
         this.ui.renderStaffBar();
       }
 
-      // Fim do expediente (18:00)
-      if (this.shiftElapsed >= DoceTurno.CONSTANTS.SHIFT_DURATION_REAL_SEC) {
+      if (this.closing && this.canFinishClosing()) {
         this.endShift();
       }
     }

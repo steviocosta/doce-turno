@@ -7,6 +7,7 @@
     constructor() {
       this.enabled = true;
       this.ctx = null;
+      this.settings = { effectsVolume: 100, ambienceVolume: 55 };
     }
 
     ensureContext() {
@@ -23,7 +24,10 @@
       return this.ctx;
     }
 
-    tone(freq, duration, type, volume, delay) {
+    tone(freq, duration, type, volume, delay, spatial = null, channel = 'effects') {
+      const slider = channel === 'ambience' ? this.settings.ambienceVolume : this.settings.effectsVolume;
+      const level = (volume ?? 0.08) * slider / 100 * (spatial?.gain ?? 1);
+      if (level <= 0) return;
       const ctx = this.ensureContext();
       if (!ctx) return;
       const now = ctx.currentTime + (delay || 0);
@@ -31,10 +35,17 @@
       const gain = ctx.createGain();
       osc.type = type || 'sine';
       osc.frequency.setValueAtTime(freq, now);
-      gain.gain.setValueAtTime(volume || 0.08, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+      gain.gain.setValueAtTime(level, now);
+      gain.gain.exponentialRampToValueAtTime(Math.min(0.001, level * 0.15), now + duration);
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      if (spatial && ctx.createStereoPanner) {
+        const panner = ctx.createStereoPanner();
+        panner.pan.setValueAtTime(spatial.pan, now);
+        gain.connect(panner);
+        panner.connect(ctx.destination);
+      } else {
+        gain.connect(ctx.destination);
+      }
       osc.start(now);
       osc.stop(now + duration);
     }
@@ -57,6 +68,22 @@
       this.tone(660, 0.07, 'sine', 0.09, 0);
       this.tone(990, 0.09, 'sine', 0.09, 0.05);
       this.tone(1320, 0.12, 'sine', 0.08, 0.1);
+    }
+
+    playStationReady(spatial) {
+      this.tone(784, 0.10, 'triangle', 0.065, 0.05, spatial);
+      this.tone(1175, 0.20, 'sine', 0.07, 0.13, spatial);
+    }
+
+    playStationAmbience(type, spatial) {
+      if (type === 'espresso') {
+        this.tone(135, 0.30, 'triangle', 0.055, 0, spatial, 'ambience');
+        this.tone(310, 0.11, 'triangle', 0.025, 0.10, spatial, 'ambience');
+      } else if (type === 'mixer') {
+        this.tone(164, 0.23, 'triangle', 0.05, 0, spatial, 'ambience');
+      } else if (type === 'oven') {
+        this.tone(88, 0.40, 'sine', 0.05, 0, spatial, 'ambience');
+      }
     }
 
     playError() {

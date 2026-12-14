@@ -3,114 +3,74 @@
 
   const DoceTurno = (global.DoceTurno = global.DoceTurno || {});
 
+  const LEGACY_SKILLS = new Set([
+    'agil_1', 'agil_2', 'agil_3', 'tech_1', 'tech_2', 'tech_3', 'focus_1', 'focus_2', 'focus_3'
+  ]);
+
   const SKILL_BRANCHES = {
-    agility: {
-      id: 'agility',
-      name: '⚡ Agilidade',
+    service: {
+      name: 'Atendimento',
       nodes: [
-        {
-          id: 'agil_1',
-          tier: 1,
-          name: 'Passos Firmes',
-          desc: '+6% velocidade de movimento natural pelo estabelecimento.',
-          req: null,
-          effects: { moveSpeedMult: 0.06 }
-        },
-        {
-          id: 'agil_2',
-          tier: 2,
-          name: 'Gestos Precisos',
-          desc: '+8% rapidez no preparo de doces, caixa e atendimento.',
-          req: 'agil_1',
-          effects: { workSpeedMult: 0.08 }
-        },
-        {
-          id: 'agil_3',
-          tier: 3,
-          name: 'Fluxo Profissional',
-          desc: '+6% velocidade de movimento e +7% rapidez adicional.',
-          req: 'agil_2',
-          effects: { moveSpeedMult: 0.06, workSpeedMult: 0.07 }
-        }
+        { id: 'service_queue', tier: 1, name: 'Leitura de fila', req: null,
+          desc: 'IA · Prioriza mesas abaixo de 50% de paciência ao escolher o próximo atendimento.',
+          effects: { urgentOrderThreshold: 0.50 } },
+        { id: 'service_tray', tier: 2, name: 'Bandeja dupla', req: 'service_queue',
+          desc: 'Manual · Leva até dois itens por viagem.',
+          effects: { manualCarryBonus: 1 } },
+        { id: 'service_flow', tier: 3, name: 'Atendimento de salão', req: 'service_tray',
+          desc: 'Ambos · Atividades de salão 14% mais rápidas e bônus de gorjeta nos pedidos em que atua.',
+          effects: { hallSpeedBonus: 0.14, tipBonus: 0.08 } }
       ]
     },
-    technique: {
-      id: 'technique',
-      name: '🎯 Técnica & Qualidade',
+    production: {
+      name: 'Produção',
       nodes: [
-        {
-          id: 'tech_1',
-          tier: 1,
-          name: 'Olho Clínico',
-          desc: 'Reduz em 50% a chance de errar pedidos ou queimar receitas.',
-          req: null,
-          effects: { errorReduction: 0.50 }
-        },
-        {
-          id: 'tech_2',
-          tier: 2,
-          name: 'Toque de Chef',
-          desc: '+25% de gorjeta nos pedidos atendidos ou preparados.',
-          req: 'tech_1',
-          effects: { tipBonus: 0.25 }
-        },
-        {
-          id: 'tech_3',
-          tier: 3,
-          name: 'Mestre Artesão',
-          desc: 'Zero chance de erro/queima e +20% de gorjeta adicional.',
-          req: 'tech_2',
-          effects: { errorReduction: 0.50, tipBonus: 0.20 }
-        }
+        { id: 'production_check', tier: 1, name: 'Rotina de bancada', req: null,
+          desc: 'Ambos · Reduz a chance de erro de preparo em 25%.',
+          effects: { errorReduction: 0.25 } },
+        { id: 'production_turbo', tier: 2, name: 'Ponto preciso', req: 'production_check',
+          desc: 'Manual · Estende a faixa do Turbo em 8 pontos percentuais para cada lado.',
+          effects: { turboWindowBonus: 0.08 } },
+        { id: 'production_flow', tier: 3, name: 'Ritmo de confeitaria', req: 'production_turbo',
+          desc: 'Ambos · Acelera o trabalho nas estações de preparo em 15%.',
+          effects: { kitchenSpeedBonus: 0.15 } }
       ]
     },
-    focus: {
-      id: 'focus',
-      name: '🧠 Multifunção & Foco',
+    operations: {
+      name: 'Operação',
       nodes: [
-        {
-          id: 'focus_1',
-          tier: 1,
-          name: 'Bandeja Dupla',
-          desc: 'Permite carregar até 2 itens simultaneamente.',
-          req: null,
-          effects: { carryCapacityBonus: 1 }
-        },
-        {
-          id: 'focus_2',
-          tier: 2,
-          name: 'Sangue Frio',
-          desc: '-40% perda de energia/estresse em dias festivos e picos.',
-          req: 'focus_1',
-          effects: { stressReduction: 0.40 }
-        },
-        {
-          id: 'focus_3',
-          tier: 3,
-          name: 'Polivalente',
-          desc: '+20% eficiência fora do setor principal e +25% energia máxima.',
-          req: 'focus_2',
-          effects: { offRoleBonus: 0.20, maxEnergyBonus: 25 }
-        }
+        { id: 'operations_stock', tier: 1, name: 'Estoque preventivo', req: null,
+          desc: 'IA · Considera a reposição quando a bancada cai abaixo de 70% da capacidade.',
+          effects: { restockThresholdBonus: 0.15 } },
+        { id: 'operations_crate', tier: 2, name: 'Reposição em lote', req: 'operations_stock',
+          desc: 'Ambos · A caixa de reposição passa a levar até seis unidades.',
+          effects: { crateCapacityBonus: 2 } },
+        { id: 'operations_stamina', tier: 3, name: 'Fôlego de turno', req: 'operations_crate',
+          desc: 'Ambos · Ganha 15 de energia máxima e gasta 20% menos energia em feriados.',
+          effects: { maxEnergyBonus: 15, stressReduction: 0.20 } }
       ]
     }
   };
+
+  const SKILL_NODES = new Map(Object.values(SKILL_BRANCHES)
+    .flatMap((branch) => branch.nodes.map((node) => [node.id, node])));
 
   class SkillTreeSystem {
     static getBranches() {
       return SKILL_BRANCHES;
     }
 
-    static getAllNodes() {
-      const list = [];
-      Object.values(SKILL_BRANCHES).forEach((b) => {
-        b.nodes.forEach((n) => list.push(n));
-      });
-      return list;
+    static findNode(nodeId) {
+      return SKILL_NODES.get(nodeId) || null;
     }
 
-    static findNode(nodeId) {
-      return this.getAllNodes().find((n) => n.id === nodeId) || null;
+    static refundLegacySkills(staff) {
+      if (!Array.isArray(staff.unlockedSkills)) return 0;
+      const legacy = new Set(staff.unlockedSkills.filter((id) => LEGACY_SKILLS.has(id)));
+      if (!legacy.size) return 0;
+      staff.unlockedSkills = staff.unlockedSkills.filter((id) => !legacy.has(id));
+      staff.skillPoints = (staff.skillPoints ?? 1) + legacy.size;
+      return legacy.size;
     }
 
     static canUnlock(staff, nodeId) {
@@ -128,7 +88,7 @@
       staff.unlockedSkills.push(nodeId);
       const mods = this.computeModifiers(staff);
       staff.maxEnergy = 100 + mods.maxEnergyBonus;
-      staff.energy = Math.min(staff.maxEnergy, staff.energy + 15);
+      staff.energy = Math.min(staff.maxEnergy, staff.energy);
       return true;
     }
 
@@ -138,9 +98,14 @@
         workSpeedMult: 1.0,
         errorReduction: 0,
         tipBonus: 0,
-        carryCapacity: 1,
+        manualCarryBonus: 0,
+        urgentOrderThreshold: 0,
+        hallSpeedBonus: 0,
+        kitchenSpeedBonus: 0,
+        turboWindowBonus: 0,
+        restockThresholdBonus: 0,
+        crateCapacityBonus: 0,
         stressReduction: 0,
-        offRoleBonus: 0,
         maxEnergyBonus: 0
       };
 
@@ -148,22 +113,13 @@
       unlocked.forEach((id) => {
         const node = this.findNode(id);
         if (!node || !node.effects) return;
-        const e = node.effects;
-        if (e.moveSpeedMult) mods.moveSpeedMult += e.moveSpeedMult;
-        if (e.workSpeedMult) mods.workSpeedMult += e.workSpeedMult;
-        if (e.errorReduction) mods.errorReduction += e.errorReduction;
-        if (e.tipBonus) mods.tipBonus += e.tipBonus;
-        if (e.carryCapacityBonus) mods.carryCapacity += e.carryCapacityBonus;
-        if (e.stressReduction) mods.stressReduction += e.stressReduction;
-        if (e.offRoleBonus) mods.offRoleBonus += e.offRoleBonus;
-        if (e.maxEnergyBonus) mods.maxEnergyBonus += e.maxEnergyBonus;
+        for (const [key, value] of Object.entries(node.effects)) mods[key] += value;
       });
 
       // Bônus sutil e realista por nível (sem velocidade artificial)
       const lvl = Math.max(1, staff ? staff.level : 1);
-      mods.moveSpeedMult = Math.min(1.28, mods.moveSpeedMult + (lvl - 1) * 0.015);
-      mods.workSpeedMult = Math.min(1.42, mods.workSpeedMult + (lvl - 1) * 0.025);
-      mods.errorReduction = Math.min(1.0, mods.errorReduction + (lvl - 1) * 0.04);
+      mods.moveSpeedMult = Math.min(1.10, 1 + (lvl - 1) * 0.012);
+      mods.workSpeedMult = Math.min(1.15, 1 + (lvl - 1) * 0.018);
 
       return mods;
     }

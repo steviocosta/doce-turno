@@ -213,6 +213,16 @@
 
       this.drawParticles(ctx, game);
       this.drawStationOverlays(ctx, game);
+      const focus = game.getOperationFocus();
+      const marked = focus && game.map.getStation(focus.stationId);
+      if (marked) {
+        ctx.save();
+        ctx.strokeStyle = '#ffd57a';
+        ctx.lineWidth = 5;
+        ctx.setLineDash([12, 8]);
+        ctx.strokeRect(marked.x - marked.w / 2 - 9, marked.y - marked.h / 2 - 9, marked.w + 18, marked.h + 18);
+        ctx.restore();
+      }
       this.drawCustomerOverlays(ctx, game);
       this.drawFloatingTexts(ctx, game);
 
@@ -294,6 +304,12 @@
 
         // Tapete bistrô bordado no centro do Salão
         if (z.id === 'hall') {
+          if (game.map.floorAccent) {
+            ctx.globalAlpha = 0.45;
+            ctx.fillStyle = game.map.floorAccent;
+            ctx.fillRect(z.x, z.y, z.w, z.h);
+            ctx.globalAlpha = 1;
+          }
           const rx = 120, ry = 148, rw = 570, rh = 620;
           ctx.fillStyle = 'rgba(38, 18, 8, 0.16)';
           this.drawRoundedRect(ctx, rx + 4, ry + 5, rw, rh, 22);
@@ -371,48 +387,15 @@
 
     draw3DWalls(ctx, game) {
       const b = game.map.building;
-      const wallThick = 16;
-
       ctx.save();
       // 1) Parede Norte Contínua (com face interna estilizada por cômodo!)
       this.draw3DWallSegment(ctx, b.x, b.y, 830, 38, '#e8dac6', '#5a3a29');       // Salão (boiserie creme)
       this.draw3DWallSegment(ctx, 890, b.y, 590, 38, '#f0ece6', '#4a5568');       // Cozinha (azulejo metrô)
-      this.draw3DWallSegment(ctx, 1480, b.y, 380, 38, '#cbd6e0', '#3f566e');      // Estoque
+      this.draw3DWallSegment(ctx, 1480, b.y, b.x + b.w - 1480, 38, '#cbd6e0', '#3f566e');
 
-      // 2) Parede Oeste (com 2 janelas panorâmicas)
-      this.draw3DWallSegment(ctx, b.x - wallThick, b.y, wallThick, b.h + wallThick, '#4a2e1f', '#5a3a29');
-
-      // 3) Parede Leste
-      this.draw3DWallSegment(ctx, b.x + b.w, b.y, wallThick, b.h + wallThick, '#4a2e1f', '#5a3a29');
-
-      // 4) Parede Sul (Fachada com abertura da Porta de Entrada e Porta de Saída!)
-      // Esquerda da entrada
-      this.draw3DWallSegment(ctx, b.x, b.y + b.h - 14, 70, 22, '#6b422b', '#4a2c1c');
-      // Entre entrada (x=130..230) e saída (x=1020..1120)
-      this.draw3DWallSegment(ctx, 230, b.y + b.h - 14, 790, 22, '#6b422b', '#4a2c1c');
-      // Direita da saída
-      this.draw3DWallSegment(ctx, 1120, b.y + b.h - 14, 740, 22, '#6b422b', '#4a2c1c');
-
-      // 5) Parede Divisória Interna: Salão (x=890) | Cozinha & Caixa
-      // Trecho norte até janela de passagem (y=56..225)
-      this.draw3DWallSegment(ctx, 882, b.y, 16, 170, '#d8cbb8', '#523424');
-      // Trecho entre passagem (y=415) e porta vai-e-vem da cozinha (y=495)
-      this.draw3DWallSegment(ctx, 882, 415, 16, 80, '#d8cbb8', '#523424');
-      // Pilar separando cozinha do arco do caixa (y=600..715)
-      this.draw3DWallSegment(ctx, 882, 600, 16, 115, '#d8cbb8', '#523424');
-      // Pilar sul do arco do caixa (y=915..980)
-      this.draw3DWallSegment(ctx, 882, 915, 16, 65, '#d8cbb8', '#523424');
-
-      // 6) Parede Divisória Interna: Cozinha (y=640) | Caixa (com passagem de serviço à direita x=1355..1480)
-      this.draw3DWallSegment(ctx, 890, 624, 465, 32, '#e2ddd4', '#4d3a2f');
-
-      // 7) Parede Divisória Interna: Cozinha/Caixa (x=1480) | Estoque & Descanso
-      // Trecho norte até porta do depósito (y=56..220)
-      this.draw3DWallSegment(ctx, 1472, b.y, 16, 164, '#cbd6e0', '#3f566e');
-      // Trecho central entre porta do depósito (y=360) e porta do descanso (y=720)
-      this.draw3DWallSegment(ctx, 1472, 360, 16, 360, '#cbd6e0', '#3f566e');
-      // Trecho sul (y=845..980)
-      this.draw3DWallSegment(ctx, 1472, 845, 16, 135, '#cbd6e0', '#3f566e');
+      for (const wall of game.map.getWalls()) {
+        this.draw3DWallSegment(ctx, wall.x, wall.y, wall.w, wall.h, wall.color, '#594334');
+      }
 
       // Placas arquitetônicas discretas em latão fixadas nas paredes norte
       this.drawRoomPlaque(ctx, 475, b.y + 20, 'SALÃO & BISTRÔ', '#e8b06b');
@@ -652,6 +635,7 @@
       const nearestToPlayer = possessed ? game.map.findNearestStation(possessed.x, possessed.y, 118) : null;
 
       for (const s of game.map.stations) {
+        if (s.owned === false) continue;
         const isHighlighted = nearestToPlayer && nearestToPlayer.id === s.id;
         ctx.save();
 
@@ -1346,8 +1330,8 @@
       ctx.fill();
 
       const apronGrad = ctx.createLinearGradient(-12, -3 + bob, 12, 16 + bob);
-      apronGrad.addColorStop(0, roleCfg.color);
-      apronGrad.addColorStop(1, roleCfg.apron);
+      apronGrad.addColorStop(0, staff.apronColor || roleCfg.color);
+      apronGrad.addColorStop(1, staff.apronColor || roleCfg.apron);
       ctx.fillStyle = apronGrad;
       this.drawRoundedRect(ctx, -12.5, -2 + bob, 25, 18.5, 8);
       ctx.fill();
@@ -1877,6 +1861,7 @@
         const alpha = DoceTurno.clamp(p.life / p.maxLife, 0, 1);
         ctx.globalAlpha = alpha;
         if (p.kind === 'steam') {
+          if (game.viewSettings.reducedMotion) continue;
           ctx.fillStyle = p.color;
           ctx.beginPath();
           ctx.arc(p.x, p.y, p.size * (1.5 - alpha * 0.45), 0, Math.PI * 2);
@@ -1946,8 +1931,9 @@
         if (s.activeJob) {
           const job = s.activeJob;
           const isPlayerNear = possessed && DoceTurno.dist(possessed.x, possessed.y, s.x, s.y) < 118;
-          if (job.progress >= 1) {
-            const bounce = Math.sin(this.time * 9) * 3.5;
+          const state = game.getProductionState(s, isPlayerNear ? possessed : null);
+          if (state === 'ready') {
+            const bounce = game.viewSettings.reducedMotion ? 0 : Math.sin(this.time * 9) * 3.5;
             ctx.save();
             ctx.fillStyle = '#5ec28c';
             ctx.beginPath();
@@ -1962,6 +1948,7 @@
             ctx.fillText('✓', s.x, s.y - 40 + bounce);
             ctx.restore();
           } else {
+            const range = isPlayerNear && !job.qteUsed ? possessed.getTurboWindow(job) : null;
             this.drawCircularProgress(
               ctx,
               s.x,
@@ -1969,20 +1956,19 @@
               19,
               job.progress,
               '#f4c152',
-              isPlayerNear && !job.qteUsed ? { start: job.qteStart, end: job.qteEnd } : null
+              range
             );
-            if (isPlayerNear && !job.qteUsed && job.progress >= job.qteStart && job.progress <= job.qteEnd) {
-              ctx.save();
-              ctx.fillStyle = '#f4c152';
-              ctx.font = '800 12.5px Segoe UI, sans-serif';
-              ctx.textAlign = 'center';
-              ctx.strokeStyle = '#241711';
-              ctx.lineWidth = 3.5;
-              ctx.strokeText('⚡ ESPAÇO!', s.x, s.y - 72);
-              ctx.fillText('⚡ ESPAÇO!', s.x, s.y - 72);
-              ctx.restore();
-            }
           }
+          const label = state === 'ready' ? 'PRONTO' : state === 'turbo' ? '⚡ ESPAÇO / E' : 'EM PREPARO';
+          ctx.save();
+          ctx.fillStyle = state === 'turbo' ? '#f4c152' : '#fff3df';
+          ctx.font = '800 12.5px Segoe UI, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.strokeStyle = '#241711';
+          ctx.lineWidth = 3.5;
+          ctx.strokeText(label, s.x, s.y - 72);
+          ctx.fillText(label, s.x, s.y - 72);
+          ctx.restore();
         }
 
         if (s.type === 'cashier' && s.progress > 0) {

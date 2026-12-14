@@ -9,6 +9,7 @@
     WORLD_WIDTH: 1920,
     WORLD_HEIGHT: 1120,
     SHIFT_DURATION_REAL_SEC: 260, // 4m20s reais = 07:00 às 20:00 (13h de funcionamento)
+    LAST_ROUND_SECONDS: 70,
     SHIFT_START_HOUR: 7,
     SHIFT_END_HOUR: 20,
     MAX_STAFF_WORK_HOURS: 8, // 8h de trabalho + 1h de almoço = janela de 9h
@@ -44,11 +45,11 @@
     },
     STARTING_MONEY: 500,
     STARTING_REPUTATION: 52,
-    DAILY_FIXED_OVERHEAD: 40, // Aluguel, luz e água diários
+    DAILY_FIXED_OVERHEAD: 28, // Custos fixos do ponto compacto
     OVERHEAD_PER_EXTRA_STAFF: 5,
     MARKET_URGENT_MARKUP: 1.15, // +15% taxa de compra emergencial no mercado
     MARKET_BASE_DURATION_SEC: 11, // Tempo fora no mercado (Estoquista vai mais rápido)
-    MAX_STAFF: 6,
+    MAX_STAFF: 7, // seis contratados e o dono
     SAVE_KEY: 'doce_turno_save_v1',
 
     ROLES: {

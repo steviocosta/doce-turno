@@ -63,7 +63,8 @@
       const weekdayIdx = (absDay - 1) % 7; // 0=Seg .. 6=Dom
       const isWeekend = weekdayIdx >= 4; // Sex(4), Sáb(5), Dom(6)
 
-      const holiday = HOLIDAYS.find(
+      const isTrainingDay = absDay === 1;
+      const holiday = !isTrainingDay && HOLIDAYS.find(
         (h) => h.month === monthIdx + 1 && h.day === dayOfMonth
       ) || null;
 
@@ -77,7 +78,11 @@
       let eventType = 'normal';
       let eventLabel = 'Dia Útil';
 
-      if (holiday) {
+      if (isTrainingDay) {
+        flowMultiplier = 0.36;
+        complexDemandWeight = 0;
+        eventLabel = 'Abertura guiada';
+      } else if (holiday) {
         flowMultiplier = 1.8; // +80% fluxo
         complexDemandWeight = 1.75;
         priceBonus = holiday.bonusMult;
@@ -105,6 +110,7 @@
         weekdayShort: WEEKDAYS[weekdayIdx],
         weekdayFull: WEEKDAYS_FULL[weekdayIdx],
         isWeekend,
+        isTrainingDay,
         holiday,
         weather,
         flowMultiplier,
